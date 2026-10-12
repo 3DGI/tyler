@@ -2170,7 +2170,10 @@ pub mod cesium3dtiles {
                 let root_bbox = quadtree.bbox(&world.grid);
                 let root_enu_frame =
                     RootEnuFrame::from_bbox(&source_crs, &root_bbox).expect("root ENU frame");
-                let paths = OutputPaths { tiles_dir: "t", suffix: None };
+                let paths = OutputPaths {
+                    tiles_dir: "t",
+                    suffix: None,
+                };
                 let tileset = Tileset::from_quadtree(
                     &quadtree,
                     &world,
@@ -2320,7 +2323,8 @@ pub mod cesium3dtiles {
                     assert_eq!(&split_tileset.root.content.as_ref().unwrap().uri, filename);
                     let path = dataset_dir.join(filename);
                     child.to_file(&path).expect("write external tileset");
-                    let restored: Tileset = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+                    let restored: Tileset =
+                        serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
                     assert_eq!(restored.root.id, child.root.id);
                 }
             }

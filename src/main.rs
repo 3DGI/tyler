@@ -181,14 +181,29 @@ enum TileRepresentationPolicy {
     Simplified { max_error_meters: f64 },
 }
 
-impl From<TileRepresentationPolicy> for cityjson_convert::GeometryRepresentation {
-    fn from(policy: TileRepresentationPolicy) -> Self {
-        match policy {
-            TileRepresentationPolicy::FullDetail => Self::FullDetail,
-            TileRepresentationPolicy::Simplified { max_error_meters } => {
-                Self::Simplified { max_error_meters }
-            }
+impl TryFrom<TileRepresentationPolicy> for Option<cityjson_convert::VoxelRemeshOptions> {
+    type Error = Box<dyn std::error::Error>;
+
+    fn try_from(policy: TileRepresentationPolicy) -> Result<Self, Self::Error> {
+        let TileRepresentationPolicy::Simplified { max_error_meters } = policy else {
+            return Ok(None);
+        };
+        if !max_error_meters.is_finite()
+            || max_error_meters <= 0.0
+            || max_error_meters > f64::from(f32::MAX)
+        {
+            return Err("voxel remeshing allowance must be finite, positive, and fit f32".into());
         }
+        let mut geometric_error = max_error_meters as f32;
+        if f64::from(geometric_error) > max_error_meters {
+            geometric_error = geometric_error.next_down();
+        }
+        if geometric_error <= 0.0 {
+            return Err("voxel remeshing allowance is too small to represent".into());
+        }
+        Ok(Some(cityjson_convert::VoxelRemeshOptions {
+            geometric_error,
+        }))
     }
 }
 
@@ -301,12 +316,12 @@ fn build_glb_export_options(
         metadata_class_name: cli.cesium3dtiles_metadata_class.clone(),
         feature_type_colors,
         geometry_placement,
-        representation: cityjson_convert::GeometryRepresentation::FullDetail,
         clip_bbox,
         clip_geographic_region: None,
         smooth_normals: cli.smooth_normals,
         quantize_geometry: true,
         meshopt_compression: true,
+        voxel_remesh: None,
     }
 }
 
@@ -1819,9 +1834,7 @@ impl OutputFormatBackend for Cesium3dTilesBackend {
                 })
                 .count();
             if simplified_tiles > 0 {
-                warn!(
-                    "{simplified_tiles} internal tiles request simplified content, but cityjson-convert currently writes full-detail geometry until mesh simplification support is implemented"
-                );
+                info!("Planned voxel remeshing for {simplified_tiles} internal content tiles");
             }
             let export_jobs = content_plan.jobs;
             info!("Writing unpruned 3D Tiles tileset");
@@ -1862,7 +1875,7 @@ impl OutputFormatBackend for Cesium3dTilesBackend {
             context.paths,
         );
         let mut export_options = context.export_options.clone();
-        export_options.representation = job.representation.into();
+        export_options.voxel_remesh = job.representation.try_into()?;
         match job.clip {
             TileClip::None => {}
             TileClip::GeographicRegion(bounds) => {
@@ -2447,8 +2460,11 @@ fn write_external_tilesets_if_needed(
         "Splitting the explicit tileset into external tilesets at level {}",
         split_at_level
     );
-    let external_tilesets =
-        tileset.split(split_at_level, cli.output_paths(), cli.cesium3dtiles_geometric_error_factor)?;
+    let external_tilesets = tileset.split(
+        split_at_level,
+        cli.output_paths(),
+        cli.cesium3dtiles_geometric_error_factor,
+    )?;
     for (filename, child_tileset) in &external_tilesets {
         let tileset_path = cli.output.join(filename);
         child_tileset.to_file(&tileset_path)?;
@@ -4240,6 +4256,26 @@ mod tests {
 
     #[test]
     fn explicit_quadtree_content_plan_observes_threshold_and_leaf_exception() {
+        // Planned f64 allowances must reach the f32 remesher without increasing
+        // the requested budget or silently clamping unrepresentable values.
+        let rounded: Option<cityjson_convert::VoxelRemeshOptions> =
+            TileRepresentationPolicy::Simplified {
+                max_error_meters: 1.1,
+            }
+            .try_into()
+            .expect("representable fractional allowance");
+        let rounded = f64::from(
+            rounded
+                .expect("simplified policy enables remeshing")
+                .geometric_error,
+        );
+        assert!(rounded <= 1.1 && 1.1 - rounded < f64::from(f32::EPSILON));
+        for max_error_meters in [f64::MAX, f64::MIN_POSITIVE, f64::NAN] {
+            assert!(Option::<cityjson_convert::VoxelRemeshOptions>::try_from(
+                TileRepresentationPolicy::Simplified { max_error_meters }
+            )
+            .is_err());
+        }
         let (mut world, _) = indexed_resource_world("explicit-content-plan");
         world.grid = spatial_structs::SquareGrid::new(
             &world.grid.bbox,
@@ -4284,6 +4320,12 @@ mod tests {
             let node = quadtree.node(&node_id).expect("planned node in quadtree");
             if node.children.is_empty() {
                 assert_eq!(job.representation, TileRepresentationPolicy::FullDetail);
+                let options: Option<cityjson_convert::VoxelRemeshOptions> =
+                    job.representation.try_into().expect("full-detail options");
+                assert!(
+                    options.is_none(),
+                    "full-detail leaves must bypass remeshing"
+                );
                 continue;
             }
 
@@ -4294,6 +4336,15 @@ mod tests {
             let expected_error =
                 8.0 / 2_f64.powi(i32::from(job.content_tile_coord.level - root_level));
             assert!((max_error_meters - expected_error).abs() < f64::EPSILON);
+            let remesh: Option<cityjson_convert::VoxelRemeshOptions> =
+                job.representation.try_into().expect("simplified options");
+            let budget = f64::from(
+                remesh
+                    .expect("internal content must remesh")
+                    .geometric_error,
+            );
+            assert!(budget > 0.0 && budget <= max_error_meters);
+            assert!((budget - expected_error).abs() < f64::EPSILON);
             has_deeper_internal_content |= job.content_tile_coord.level > root_level;
         }
         assert!(
@@ -4364,7 +4415,10 @@ mod tests {
         );
         assert_eq!(at_threshold.first_content_width_meters, Some(root_width));
 
-        let paths = OutputPaths { tiles_dir: "t", suffix: None };
+        let paths = OutputPaths {
+            tiles_dir: "t",
+            suffix: None,
+        };
         for factor in [0.0, 0.012, 0.024, 0.048] {
             world.grid.bbox[2] = 1.25;
             world.grid.bbox[5] = 2.75;
@@ -4584,10 +4638,7 @@ mod tests {
                     .expect("single entry error")
                     >= 0.0
             );
-            assert_eq!(
-                tileset_json["root"]["content"]["uri"],
-                "t/0/0/0-0-0.glb"
-            );
+            assert_eq!(tileset_json["root"]["content"]["uri"], "t/0/0/0-0-0.glb");
         }
     }
 
@@ -4625,7 +4676,10 @@ mod tests {
 
         let root_enu_frame =
             compute_root_enu_frame(&world, &quadtree).expect("compute root ENU frame");
-        let paths = OutputPaths { tiles_dir: "t", suffix: None };
+        let paths = OutputPaths {
+            tiles_dir: "t",
+            suffix: None,
+        };
         for factor in [0.0, 0.012, 0.024, 0.048] {
             let mut tileset = formats::cesium3dtiles::Tileset::from_quadtree(
                 &quadtree,
@@ -4807,8 +4861,16 @@ mod tests {
         }
         assert_eq!(original_root["region"][4], expected_heights[0]);
         assert_eq!(original_root["region"][5], expected_heights[1]);
-        let subtrees =
-            make_implicit_subtrees(&mut tileset, &content_tile_ids, Path::new("subtrees"));
+        let paths = OutputPaths {
+            tiles_dir: "t",
+            suffix: None,
+        };
+        let subtrees = make_implicit_subtrees(
+            &mut tileset,
+            &content_tile_ids,
+            Path::new("subtrees"),
+            paths,
+        );
         assert_eq!(
             serde_json::to_value(&tileset).expect("implicit tileset")["root"]["boundingVolume"],
             original_root
@@ -4818,7 +4880,12 @@ mod tests {
         let mut unbounded = resource_tileset(&world, &quadtree);
         assert_eq!(
             subtrees,
-            make_implicit_subtrees(&mut unbounded, &content_tile_ids, Path::new("subtrees")),
+            make_implicit_subtrees(
+                &mut unbounded,
+                &content_tile_ids,
+                Path::new("subtrees"),
+                paths
+            ),
             "height limits preserve content availability"
         );
     }
