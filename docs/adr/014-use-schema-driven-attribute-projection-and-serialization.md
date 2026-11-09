@@ -2,7 +2,8 @@
 
 ## Status
 
-Proposed
+Proposed; revised to reflect the
+[agreed cross-repository review](../schema-driven-attribute-serialization-review.md).
 
 ## Supersedes
 
@@ -12,286 +13,252 @@ Proposed
 
 ## Context
 
-Tyler and `cityjson-convert` serialize CityObject attributes into CityJSON,
-CityJSONSeq, TSV, GeoPackage, and GLB, including GLBs used as 3D Tiles
-content. OBJ has no attribute representation. The existing design grew from
-three related but separate proposals:
+Tyler and `cjconvert` export CityJSON, CityJSONSeq, GeoPackage and GLB, including
+GLB content inside Tyler's 3D Tiles. Their writers currently infer attribute
+storage. The old `--object-attributes name:type` option also selects and
+converts values before serialization.
 
-- ADR 011 assigned model shaping to Tyler and physical output conversion to
-  `cityjson-convert`, but used `--object-attributes name:type` for attribute
-  selection and coercion.
-- ADR 012 defined an input-driven GeoPackage geometry and layer mapping, but
-  mixed that mapping with locally inferred attribute columns.
-- ADR 013 aligned Tyler's tabular inference with CityArrow, but left the same
-  value-shape rules implemented independently in `cityjson-arrow` and
-  `cityjson-convert`.
+3dbag-specs now separates an attribute's meaning from its exported form. A
+semantic catalogue defines value types, nullability, precision and descriptive
+information. Separate CityJSON, GeoPackage and Tiles projections select
+attributes and specify storage. This split is easier to review and should be
+preserved. It replaces this ADR's earlier proposal for one combined schema.
 
-The 3DBAG project has a more expressive attribute specification. Its
-`attributes.json` describes an attribute's type, nullability, precision,
-format, categorical values, and the output formats and locations where the
-attribute belongs. It was originally designed to validate already serialized
-3DBAG products, and its current JSON Schema hard-codes 3DBAG formats, layer
-names, languages, shallow array items, and unqualified `int` and `float`
-types.
-
-The reusable part of this design is not 3DBAG's particular output topology. It
-is the separation between an attribute's serialization contract and the
-format-specific writer that realizes the contract. Tyler remains an ETL and
-data-wrangling tool: the input model is transformed into the desired
-CityObject, geometry, hierarchy, and semantic shape before serialization.
-Attribute rules may select and transform attributes inside locations produced
-from that input, but do not manufacture a 3DBAG-specific layer structure.
-
-The inference problem is also not inherently Tyler-specific or tabular.
-CityJSON, CityJSONSeq, GLB metadata, Arrow, Parquet, TSV, and GeoPackage all
-need the same recursive value shapes, numeric conflict rules, schema
-applicability, and mismatch behavior. A `cityjson-tabular` crate would give
-non-tabular writers the wrong dependency and would prematurely introduce a
-common table model for writers whose row layouts remain different.
+The [review](../schema-driven-attribute-serialization-review.md) also found that
+the existing JSON writer can serialize prepared values without a new
+formatting API. Common attribute rules can live in `cityjson-convert` for now;
+a separate cityjson-rs crate and Arrow integration are unnecessary for this
+feature.
 
 ## Decision
 
-### Shared attribute domain
+### Scope
 
-Add a lightweight `cityjson-attributes` crate to the `cityjson-rs` workspace.
-The crate owns:
+Add optional specification-based selection, conversion and serialization to
+CityJSON, CityJSONSeq, GeoPackage and GLB. Cover CityObject and semantic-surface
+attributes. Surface attributes are ordinary attributes for this work, even
+though CityJSON stores them under geometry semantics.
 
-- the generalized attribute-specification model and semantic validation;
-- recursive attribute value shapes and whole-field projection;
-- numeric widening and heterogeneous `Json` fallback;
-- exact `(format, location, attribute)` applicability resolution;
-- schema-driven coercion and value validation; and
-- structured diagnostics and immutable resolved projections.
+TSV exports all input attributes without consulting 3dbag-specs. It needs no
+projection or specification-based filtering, rounding or validation. Keep its
+existing tables, options and text encoding. OBJ remains geometry only.
 
-The crate does not own layer or table creation, flattened column naming, SQL,
-TSV escaping, JSON token writing, Arrow arrays, GLB buffer layout, CLI
-handling, or warning presentation. Format implementations translate a resolved
-logical projection into their native representation.
+Addresses, dataset metadata and other fields outside ordinary attributes are
+outside the specification scope. Preserve their existing export behavior.
+Writers continue to control fixed IDs, geometry and relationships.
 
-`cityjson-arrow` uses the shared inference and keeps its Arrow-specific
-`ProjectionLayout`, schema, arrays, and package transport. `cityjson-json`
-consumes a resolved projection when writing CityJSON or CityJSONSeq.
-`cityjson-convert` uses the same projection in its tabular and GLB writers.
-`cityjson-lib` re-exports the public attribute API.
+### One manifest, separate definitions
 
-No legacy API wrappers or aliases are retained. The repositories are under
-active development, and a clean break gives the new shared domain one
-vocabulary.
+Add a small, versioned manifest referring to one semantic catalogue and the
+available format projections. Resolve relative URI references against the
+manifest's file path or retrieval URL. Publish the directory as a pinned
+release bundle, with a contract version separate from the 3DBAG release.
 
-### Generalized specification
+`--attribute-specification <PATH>` selects the manifest. Library callers may
+provide already loaded, validated documents. Fetching and caching stay outside
+the shared value rules. Copying only the manifest requires preserving its
+original base URL to resolve remote references.
 
-Generalize the 3DBAG attribute specification schema while keeping its
-top-level dictionary of exact attribute names.
+Projection attribute keys refer to that catalogue; per-attribute URLs are not
+needed. JSON Schema `$ref` does not automatically link or load these data files.
 
-The type vocabulary is:
+### Actual names and separate value/storage types
+
+Use the actual input name in semantic definitions and projection references.
+Do not silently rename attributes. For example, use `b3_h_dak_50p` throughout,
+rather than `b3_h_50p` with an output alias. Normal layout prefixes such as
+GeoPackage's `attributes__` remain part of column naming.
+
+Keep semantic `int`, `float`, `bool`, `string`, `date`, `datetime` and `array`
+types. Keep storage types in projections. `INTEGER` alone does not say whether
+a value is a count or a boolean; `TEXT` alone does not identify a date or array.
+Numeric widths belong to the output definition, not the semantic catalogue.
+
+3dbag-specs remains responsible for its product requirements, including Dutch
+and English documentation and its allowed product types and LoDs. Tyler's
+common processing must also work with other datasets without requiring those
+translations or imposing 3DBAG's enumerated choices.
+
+Validate references and compatibility across files, not just individual JSON
+documents. Check contract versions, names, unique output names, unique Tiles
+selectors, storage compatibility, temporal format syntax, categorical keys
+and conflicts with fixed structural fields before modifying output paths.
+
+### Shared code in cityjson-convert
+
+Put specification parsing/checks, field selection, conversion, rounding,
+inference and structured diagnostics in a module of `cityjson-convert`.
+Tyler and `cjconvert` already depend on it. Reuse existing inference where it
+preserves values; do not introduce a generic attribute framework.
+
+Writers retain their format-specific work. Prepare JSON attributes on an owned
+or mutable model, then use the existing cityjson-rs writer. GeoPackage keeps
+table and column handling; GLB keeps buffer and missing-value encoding.
+
+Do not add `cityjson-attributes` or move these rules into `cityjson-types`.
+Keep Arrow separate. Reconsider generalization or extraction when working on
+Arrow and its actual needs are known.
+
+### Output structure and selection
+
+Tyler owns selection, hierarchy and LoD transformations, parent inheritance,
+the scan before export and tiling. `cityjson-convert` writes prepared models.
+Writers derive tables and other output locations from the transformed input
+and existing layout rules. Specifications do not create, rename, split or
+merge layers, and do not manufacture the historic 3DBAG GeoPackage topology.
+
+| Output | Specification used | Where rules apply |
+|---|---|---|
+| CityJSON and CityJSONSeq | `cityjson` | CityObject or semantic-surface type |
+| GeoPackage | `gpkg` | Generated table matched by its projection entry |
+| GLB and Tiles content | Selected entry in `ogc3dtiles` | Entry's attribute list and metadata class |
+| TSV | None | Export input attributes using existing writer options |
+| OBJ | None | Geometry only |
+
+With a specification, include attributes declared at the produced location.
+Omit and warn about undeclared input attributes or attributes declared only
+elsewhere. Warn about expected attributes missing from a produced location,
+without inventing a field. Do not warn about locations the input never creates
+or create semantic output solely because rules mention it. Nested object
+properties are not individually selectable in this version.
+
+Remove `--object-attributes name:type` and its replaced APIs. Keep
+`--include-parent-attributes` as a transformation before attribute processing.
+Without a specification, retain existing writer behavior. Do not add legacy
+schema or API wrappers.
+
+### Explicit Tiles and GLB choice
+
+Keep separate Tiles entries because their attribute lists may differ. Both
+CLIs select one explicitly:
 
 ```text
-int8 int16 int32 int64
-uint8 uint16 uint32 uint64
-float32 float64
-bool string date datetime array
+--attribute-specification <PATH> --attribute-tileset lod22
 ```
 
-Array `items` use the same value specification recursively and are required
-for `array`. Nested object schemas are not introduced. Nested input objects
-remain supported through default projection and `Json` fallback, but are not
-schema-addressable in this version.
+Require the selector when applying the Tiles projection, including standalone
+GLB. Match exactly one entry's existing `selector.lod`; unknown or duplicate
+matches are configuration errors. Do not infer it from geometry LoDs, order,
+filenames or class names. This choice changes attribute rules, not geometry.
+Standalone GLB uses the same definition without creating a tileset.
 
-Every attribute requires `type`, `nullable`, and a non-empty `appliesTo`.
-`nullable` is `true`, `false`, or `null`; `null` means that the specification
-does not assert nullability. Format names, location names, and translation
-language keys are open strings. Descriptive 3DBAG fields become optional in
-the generalized contract, while a separate 3DBAG profile requires its richer
-metadata and Dutch and English translations.
+The selected entry supplies the metadata class. It replaces CLI defaults such
+as Tyler's `citymodel` and `cjconvert`'s `cityobject`. A conflicting explicit
+`--3dtiles-metadata-class` is an error. Without a specification, that option
+continues to work. Current 3DBAG entries use class `building`.
 
-`precision` is valid only for floats and is an integer from 0 through 17. It
-means a maximum number of decimal places. Values are rounded to nearest and
-trailing zeroes are not added.
+### Export preferences and whole-field fallback
 
-Dates and datetimes remain strings. Their required `valueFormat` is a
-Chrono-compatible strftime expression. Partial formats such as `%Y` are
-validated through Chrono's lower-level parsed-field API rather than through a
-constructor that requires a complete calendar date. A value that does not
-match remains unchanged, retains its declared Date or Datetime field type, and
-produces a warning.
+A projection expresses preferences rather than a mandatory publication check.
+Invalid definitions are fatal before output modification. Incompatible input
+values warn and continue.
 
-The optional `values` catalogue is validated against the declared scalar type.
-Unlisted values are preserved and warned about.
+Resolve complete fields across the selected data before parallel export. If
+any non-null value cannot use the requested conversion or storage, keep the
+selected field but use its inferred fallback for the whole field. Preserve
+original values, including large integers that would lose precision if
+converted to float. Every tile using the field must use the same decision.
+The scan and writers must see the same selected and inherited values.
 
-The existing 3DBAG specification is migrated in the same breaking change:
+Allow explicit scalar conversions: numbers and booleans to text,
+case-insensitive `true/false`, `1/0` or `yes/no` strings and finite numeric
+values to booleans, numeric strings and booleans to numbers, and finite floats
+to integers by truncation toward zero. Check numeric bounds. Arrays require
+actual array values and apply item conversion recursively. Never automatically
+decode JSON text inside input strings: `[1,2]` is an array, but `"[1,2]"` stays
+a string.
 
-- `int` becomes `int32`;
-- `float` becomes `float32`;
-- Cesium/3D Tiles applicability becomes `glb`;
-- date formats become `%Y` or `%Y-%m-%d`; and
-- datetime formats become `%Y-%m-%dT%H:%M:%S%.3f`.
+Require `nullable: true` or `false`. False produces warnings for absent and
+explicit-null values; neither is replaced with invented data. An attribute
+absent everywhere at a produced location gets a missing-field warning without
+being synthesized. Array items have separate nullability. Preserve unlisted
+categorical values and warn.
 
-The old schema and vocabulary are not supported.
+Round float values in float64 using round-half-to-even, then narrow to the
+projected width. At one decimal place, 1.25 becomes 1.2 and 1.75 becomes 1.8.
+Precision is a maximum of 0–17 decimal places; do not pad trailing zeroes.
+Keep JSON number tokens, allowing standard forms such as `12.0` and `-0.0`.
 
-### Input-driven output structure
-
-Writers derive their native locations solely from transformed input and their
-established format rules. The specification cannot create, rename, map, split,
-or merge locations.
-
-The following input-driven choices from ADRs 011-013 are retained:
-
-- Tyler owns dataset orchestration, selection, hierarchy/LoD transformations,
-  parent-attribute inheritance, global preflight, and tiling.
-- `cityjson-convert` owns physical conversion from a prepared model.
-- GeoPackage layers remain determined by CityObject type, geometry family, and
-  optional LoD splitting. Existing fixed identity and geometry constraints
-  remain.
-- TSV and GeoPackage retain writer-specific row layouts and deterministic
-  flattened names.
-- CityArrow and CityParquet retain native nested transport layouts.
-
-The actual native location is reported to the shared resolver:
-
-| Output | Format identifier | Location identifier |
-|---|---|---|
-| CityJSON | `cityjson` | CityObject or semantic type |
-| CityJSONSeq | `cityjson` | CityObject or semantic type |
-| GeoPackage | `gpkg` | generated table name |
-| TSV | `tsv` | stable logical table name, such as `cityobjects` or `semantics` |
-| GLB | `glb` | configured structural-metadata class |
-
-CityJSONSeq deliberately reuses `cityjson` because it has the same attribute
-representation and locations. Tyler's 3D Tiles output also uses `glb` because
-its tile content is serialized by the same GLB writer with the same attribute
-representation and locations. The tileset is an orchestration concern outside
-attribute serialization.
-
-### Optional schema-driven projection
-
-Without an attribute specification, every writer follows its current
-serialization behavior.
-
-When `--attribute-specification <PATH>` is supplied, `appliesTo` is an
-attribute whitelist for the exact output format and location:
-
-- a declared attribute at the exact location is included and schema-driven;
-- an input attribute absent from the specification or declared only for
-  another location is omitted and warned about;
-- a schema-expected attribute absent from a produced location is not
-  synthesized and produces one aggregate warning; and
-- an applicability location not produced by the input does not itself warn.
-
-The schema applies to CityObject and semantic attributes. It does not cause a
-writer to materialize semantics that the selected output would not otherwise
-contain.
-
-Tyler's `--object-attributes name:type` option is removed. The specification
-provides a more precise, format/location-aware replacement for attribute
-selection and transformation. `--include-parent-attributes` remains an
-upstream ETL operation and runs before schema projection.
-
-### Coercion and whole-field fallback
-
-Schema projection resolves complete fields, not individual cells. Tyler
-preflights the selected dataset before parallel output so every tile uses the
-same resolution.
-
-The existing permissive `--object-attributes` conversions are retained and
-extended to the explicit-width vocabulary:
-
-- booleans and finite numbers can become strings;
-- recognized boolean strings and zero/nonzero finite numbers can become
-  booleans;
-- booleans and numeric strings can become numeric values;
-- finite floats can become integers by truncation toward zero;
-- integer and float narrowing is accepted only when the result is in range;
-- date and datetime values must be strings; and
-- arrays apply item conversion recursively.
-
-If any non-null value cannot be converted, the declared attribute remains
-selected but the entire field falls back to the existing inferred,
-loss-preserving representation. One structured type/coercion diagnostic counts
-the affected values.
-
-The common conflict lattice remains:
-
-- unsigned and signed integers merge to signed integer;
-- integer and float values merge to float;
-- compatible lists and structs merge recursively;
-- null affects nullability without creating a type conflict; and
-- incompatible stable shapes become `Json`.
-
-### Nulls, missing values, and categories
-
-Once an attribute exists in a produced location, omitted values and explicit
-nulls both count as violations of `nullable: false`. An attribute absent from
-every record in a produced location receives only the missing-attribute
-diagnostic. `nullable: true` and `nullable: null` do not warn.
-
-Categorical validation happens after coercion. Values absent from the optional
-catalogue are preserved and counted.
+Dates and datetimes accept strings only. `valueFormat` governs their
+serialization and uses Chrono/strftime syntax. Check input strings against it,
+including partial
+formats such as `%Y`. Preserve invalid strings and warn. Do not guess another
+input format or invent missing date/time parts.
 
 ### Physical encodings
 
-Writers translate the shared decision as follows:
+CityJSON and CityJSONSeq use native arrays and scalar JSON values. Prepare
+CityObject and surface attributes through existing mutable APIs before writing.
+The JSON writer need not read specifications or expose a formatting API.
 
-- CityJSON and CityJSONSeq emit native JSON values. Precision-controlled
-  floats remain JSON numbers, never strings.
-- TSV emits scalar text and compact JSON for arrays and `Json` fallback.
-- GeoPackage maps integers to `INTEGER`, floats to `FLOAT`, booleans to
-  `BOOLEAN`, strings to `TEXT`, dates to `DATE`, datetimes to `DATETIME`, and
-  arrays/fallback values to compact JSON `TEXT`. Dynamic attributes stay
-  physically nullable. A `uint64` field exceeding SQLite's signed integer
-  range uses the lossless fallback.
-- GLB maps explicit numeric widths to matching `EXT_structural_metadata`
-  component types. It supports native one-dimensional arrays of simple
-  scalar/string items. Unsupported nested shapes use compact JSON strings.
-  Missing numeric values use a collision-free sentinel. The same encoding
-  applies when Tyler uses the GLB as 3D Tiles content.
-- OBJ does not invoke attribute projection. If the user supplies a valid
-  specification for OBJ output, the CLI warns once and ignores it.
+Enable serde_json's `float_roundtrip` feature in `cityjson-json`. The review's
+20,000-value experiment found no changes from directly writing prepared
+floats, but 888 changed during current JSON parsing and rewriting. Accurate
+parsing preserved all values, including through cityjson-lib. With the current
+shared serde_json version, it also fixes the converter's parsing. Removing
+the extra root-document rewrite is a separate optimization.
 
-### Diagnostics
+GeoPackage follows the projection's supported column type. Current 3DBAG rules
+use `INTEGER` for integers and 0/1 booleans, `REAL` for floats, and `TEXT` for
+strings, temporal values and JSON-encoded arrays. Do not hard-code `DATE`,
+`DATETIME`, `BOOLEAN` or `FLOAT` based only on semantic type. Dynamic columns
+remain nullable. Integers outside SQLite's signed range require lossless
+whole-field JSON text fallback and a warning.
 
-Specification file I/O, JSON syntax, or semantic validation errors are fatal
-and occur before an output path is created or modified. Input/schema
-mismatches warn and continue.
+GLB follows the selected entry's widths and boolean encoding, including integer
+0/1 where requested. Use native arrays when the format supports the shape and
+item values. Unsupported shapes use compact JSON text with
+`extras.encoding: "json"`.
 
-Library code returns structured diagnostics. Tyler and `cjconvert` aggregate
-them by format, location, attribute, and category and print deterministic
-summaries. Categories include undeclared attributes, unexpected locations,
-missing expected attributes, type/coercion conflicts, non-nullable values,
-invalid temporal values, and unlisted categorical values.
+For missing GLB values:
 
-Default output contains one warning per aggregate key with the occurrence
-count. `--verbose` prints the first 100 per-value warning details globally,
-emits one cap notice, and then continues aggregate counting only. Tyler merges
-reports from all workers and prints once for the complete run.
+1. If none are missing/null, use preferred storage without a `noData` marker.
+2. Otherwise, use only a declared marker that the format permits and that
+   collides with no real value after conversion, rounding and narrowing.
+   Check across the selected dataset. Do not search for another marker.
+   `nullEncoding: "empty-string"` means `noData: ""`, safe only without real
+   empty strings.
+3. Without a safe marker, warn and write the whole field's original values as
+   compact JSON text in a `STRING` property. Declare text `null` as `noData`
+   and set `extras.encoding: "json"`.
+4. Never emit a `default` for missing data or mark a property with `noData`
+   required. Keep the same decision across tiles.
+
+The fallback stores missing/null as text `null`, an empty string as text `""`,
+the string “null” as text `"null"`, and numbers as their JSON text. Non-null
+values cannot collide with the marker. Native boolean storage cannot declare
+`noData`, so it also needs this fallback when values are missing.
+
+### Diagnostics and validation
+
+Libraries return structured diagnostics; CLIs present them. Count by format,
+location, attribute path and category. Never use actual data values as
+unbounded keys. Keep scan state bounded by fields and recursive paths rather
+than record count. Merge worker reports, avoid duplicate counting, and print
+one sorted summary per run. `--verbose` permits at most 100 detailed
+occurrences globally, then one cap notice while counting continues.
+
+For OBJ, validate an explicitly supplied specification, warn once and ignore
+it for geometry export. TSV has no specification processing.
+
+The [implementation plan](../plans/schema-driven-attribute-serialization.md)
+describes integration and verification. Prefer updating existing tests; new
+permanent tests require the approval specified by repository instructions.
+Implementation acceptance requires the relevant repositories' checks,
+including Tyler's `just ci`.
 
 ## Consequences
 
-Positive:
+The split specifications remain reviewable, with one manifest for consumers.
+Tyler and `cjconvert` share current attribute rules without adding a crate or
+changing Arrow. Output layout remains driven by input and writer options.
+TSV remains an export of input attributes independent of 3dbag-specs.
 
-- One reusable attribute domain replaces duplicated inference and conflict
-  behavior.
-- The same specification controls CityJSON, tabular, and structural-metadata
-  outputs without imposing 3DBAG's layer topology.
-- Attribute selection becomes explicit per format and native location.
-- Numeric width is part of the contract, allowing compact GLB metadata without
-  silently losing 64-bit values.
-- Tyler remains input-driven and can evolve toward richer ETL transformations
-  independently of physical writers.
+Tyler needs an extra scan for consistent field storage and missing-value
+decisions across tiles. Fallback can use a different storage type from the
+projection, with warnings, to preserve data. The manifest, specification
+corrections and accurate JSON parsing require coordinated changes across the
+three repositories. Existing `--object-attributes` commands must migrate.
 
-Trade-offs:
-
-- The feature spans the 3DBAG specification, `cityjson-rs`, and Tyler and must
-  be delivered as coordinated breaking changes.
-- Tyler needs a bounded-memory preflight pass before parallel export to ensure
-  dataset-wide field decisions.
-- `cityjson-attributes` adds one crate and one release artifact to the
-  `cityjson-rs` workspace.
-- Schema-provided attribute selection replaces `--object-attributes`; existing
-  command lines must migrate.
-
-Neutral:
-
-- Producing the historic 3DBAG GeoPackage layer topology remains a separate
-  input reshaping/layout concern.
-- A future shared tabular or PostgreSQL abstraction can build on
-  `cityjson-attributes`, but is not designed by this decision.
+Arrow sharing, a direct CityJSON root-writing API, and a generic tabular or
+PostgreSQL abstraction are outside this decision.
