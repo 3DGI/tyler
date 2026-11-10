@@ -1,5 +1,6 @@
 use anyhow::{bail, Context, Result};
 use cityjson_lib::cityjson_types::prelude::CityObjectHandle;
+use cityjson_lib::cityjson_types::resources::handles::SemanticHandle;
 use cityjson_lib::cityjson_types::v2_0::{GeometryType, VertexIndex};
 use cityjson_lib::ops::Transformer;
 use cityjson_lib::CityModel;
@@ -27,11 +28,13 @@ pub struct ObjectMesh {
     pub object_id: String,
     pub feature_type: String,
     pub triangles: Vec<SourceTriangle>,
+    pub surface_features: Vec<SemanticHandle>,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct SourceTriangle {
     pub source_positions: [[f64; 3]; 3],
+    pub surface_feature_id: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -87,6 +90,7 @@ pub fn build_triangle_mesh(
             object_id: cityobject.id().to_string(),
             feature_type: cityobject.type_cityobject().to_string(),
             triangles: Vec::new(),
+            surface_features: Vec::new(),
         };
 
         for geometry_handle in geometry_handles {
@@ -94,12 +98,26 @@ pub fn build_triangle_mesh(
             let Some(boundary) = geometry.geometry().boundaries() else {
                 continue;
             };
+            let semantic_assignments = geometry.semantics().map_or_default(|semantics| {
+                semantics.surfaces().iter().copied().collect::<Vec<_>>()
+            });
+            let mut surface_features_by_handle = std::collections::HashMap::new();
+            let mut boundary_surface_index = 0;
             match geometry.geometry().type_geometry() {
                 GeometryType::MultiSurface | GeometryType::CompositeSurface => {
                     for surface in boundary.to_nested_multi_or_composite_surface()? {
+                        let surface_feature_id = semantic_surface_feature_id(
+                            model,
+                            &semantic_assignments,
+                            boundary_surface_index,
+                            &mut surface_features_by_handle,
+                            &mut object_mesh.surface_features,
+                        )?;
+                        boundary_surface_index += 1;
                         add_surface(
                             &mut object_mesh.triangles,
                             &surface,
+                            surface_feature_id,
                             model,
                             clip_volume.as_ref(),
                         )?;
@@ -108,9 +126,18 @@ pub fn build_triangle_mesh(
                 GeometryType::Solid => {
                     for shell in boundary.to_nested_solid()? {
                         for surface in shell {
+                            let surface_feature_id = semantic_surface_feature_id(
+                                model,
+                                &semantic_assignments,
+                                boundary_surface_index,
+                                &mut surface_features_by_handle,
+                                &mut object_mesh.surface_features,
+                            )?;
+                            boundary_surface_index += 1;
                             add_surface(
                                 &mut object_mesh.triangles,
                                 &surface,
+                                surface_feature_id,
                                 model,
                                 clip_volume.as_ref(),
                             )?;
@@ -121,9 +148,18 @@ pub fn build_triangle_mesh(
                     for solid in boundary.to_nested_multi_or_composite_solid()? {
                         for shell in solid {
                             for surface in shell {
+                                let surface_feature_id = semantic_surface_feature_id(
+                                    model,
+                                    &semantic_assignments,
+                                    boundary_surface_index,
+                                    &mut surface_features_by_handle,
+                                    &mut object_mesh.surface_features,
+                                )?;
+                                boundary_surface_index += 1;
                                 add_surface(
                                     &mut object_mesh.triangles,
                                     &surface,
+                                    surface_feature_id,
                                     model,
                                     clip_volume.as_ref(),
                                 )?;
@@ -136,6 +172,7 @@ pub fn build_triangle_mesh(
         }
 
         if !object_mesh.triangles.is_empty() {
+            retain_referenced_surface_features(&mut object_mesh)?;
             objects.push(object_mesh);
         }
     }
@@ -143,9 +180,60 @@ pub fn build_triangle_mesh(
     Ok(TriangleMesh { objects })
 }
 
+fn retain_referenced_surface_features(object_mesh: &mut ObjectMesh) -> Result<()> {
+    let mut remap = vec![None; object_mesh.surface_features.len()];
+    let mut surface_features = Vec::new();
+    for triangle in &object_mesh.triangles {
+        let Some(old_id) = triangle.surface_feature_id else {
+            continue;
+        };
+        let Some(mapped) = remap.get_mut(old_id as usize) else {
+            continue;
+        };
+        if mapped.is_none() {
+            *mapped = Some(
+                u32::try_from(surface_features.len())
+                    .context("surface feature count exceeds u32 range")?,
+            );
+            surface_features.push(object_mesh.surface_features[old_id as usize]);
+        }
+    }
+    for triangle in &mut object_mesh.triangles {
+        if let Some(old_id) = triangle.surface_feature_id {
+            triangle.surface_feature_id = remap.get(old_id as usize).copied().flatten();
+        }
+    }
+    object_mesh.surface_features = surface_features;
+    Ok(())
+}
+
+fn semantic_surface_feature_id(
+    model: &CityModel,
+    assignments: &[Option<SemanticHandle>],
+    surface_index: usize,
+    features_by_handle: &mut std::collections::HashMap<SemanticHandle, u32>,
+    surface_features: &mut Vec<SemanticHandle>,
+) -> Result<Option<u32>> {
+    let Some(semantic_handle) = assignments.get(surface_index).copied().flatten() else {
+        return Ok(None);
+    };
+    if let Some(feature_id) = features_by_handle.get(&semantic_handle).copied() {
+        return Ok(Some(feature_id));
+    }
+    if model.get_semantic(semantic_handle).is_none() {
+        return Ok(None);
+    }
+    let feature_id = u32::try_from(surface_features.len())
+        .context("semantic surface feature count exceeds u32 range")?;
+    surface_features.push(semantic_handle);
+    features_by_handle.insert(semantic_handle, feature_id);
+    Ok(Some(feature_id))
+}
+
 fn add_surface(
     triangles: &mut Vec<SourceTriangle>,
     surface: &[Vec<u32>],
+    surface_feature_id: Option<u32>,
     model: &CityModel,
     clip_volume: Option<&ClipVolume>,
 ) -> Result<()> {
@@ -185,7 +273,7 @@ fn add_surface(
             source_positions[1],
             source_positions[2],
         ];
-        push_triangle(triangles, source_triangle, clip_volume)?;
+        push_triangle(triangles, source_triangle, surface_feature_id, clip_volume)?;
         return Ok(());
     }
 
@@ -230,7 +318,7 @@ fn add_surface(
         if reverse_earcut_winding {
             source_triangle.swap(1, 2);
         }
-        push_triangle(triangles, source_triangle, clip_volume)?;
+        push_triangle(triangles, source_triangle, surface_feature_id, clip_volume)?;
     }
 
     Ok(())
@@ -295,6 +383,7 @@ fn should_reverse_earcut_winding(drop_axis: usize, surface_normal: Option<[f64; 
 fn push_triangle(
     triangles: &mut Vec<SourceTriangle>,
     source_positions: [[f64; 3]; 3],
+    surface_feature_id: Option<u32>,
     clip_volume: Option<&ClipVolume>,
 ) -> Result<()> {
     let clipped_triangles = if let Some(clip_volume) = clip_volume {
@@ -307,6 +396,7 @@ fn push_triangle(
         if !is_degenerate_source_triangle(triangle) {
             triangles.push(SourceTriangle {
                 source_positions: triangle,
+                surface_feature_id,
             });
         }
     }

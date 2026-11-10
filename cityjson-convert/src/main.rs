@@ -10,7 +10,7 @@ use cityjson_convert::{
 };
 use cityjson_lib::json;
 use clap::{Args, Parser, ValueEnum};
-use log::info;
+use log::{info, warn};
 
 const CJINDEX_PAGE_SIZE: usize = 65_536;
 
@@ -37,6 +37,31 @@ struct Cli {
     /// Output format.
     #[arg(long, value_enum, default_value_t)]
     format: OutputFormat,
+    /// GLB mesh and appearance options.
+    #[command(flatten)]
+    glb: GlbCliOptions,
+    /// Attribute specification manifest to use for `CityJSON`, `GeoPackage`, or GLB attributes.
+    #[arg(long = "attribute-specification")]
+    attribute_specification: Option<PathBuf>,
+    /// Select the exact Tiles projection entry by selector.lod.
+    #[arg(long = "attribute-tileset")]
+    attribute_tileset: Option<String>,
+    /// Print up to 100 individual attribute diagnostics.
+    #[arg(long)]
+    verbose: bool,
+    // GeoPackage options.
+    #[command(flatten)]
+    gpkg: GpkgCliOptions,
+    /// TSV row-shape options.
+    #[command(flatten)]
+    tsv_rows: TsvRowCliOptions,
+    /// TSV metadata and semantics options.
+    #[command(flatten)]
+    tsv_files: TsvFileCliOptions,
+}
+
+#[derive(Args, Debug, Default)]
+struct GlbCliOptions {
     /// Default PBR base color for the generated GLB.
     #[arg(long = "native-glb-color", default_value = "#FFC0CB")]
     native_glb_color: String,
@@ -50,17 +75,8 @@ struct Cli {
     #[arg(long = "no-meshopt-compression", default_value_t = false)]
     no_meshopt_compression: bool,
     /// Metadata class name for `EXT_structural_metadata`.
-    #[arg(long = "3dtiles-metadata-class", default_value = "cityobject")]
-    metadata_class_name: String,
-    // GeoPackage options.
-    #[command(flatten)]
-    gpkg: GpkgCliOptions,
-    /// TSV row-shape options.
-    #[command(flatten)]
-    tsv_rows: TsvRowCliOptions,
-    /// TSV metadata and semantics options.
-    #[command(flatten)]
-    tsv_files: TsvFileCliOptions,
+    #[arg(long = "3dtiles-metadata-class")]
+    metadata_class_name: Option<String>,
 }
 
 #[derive(Args, Debug, Default)]
@@ -129,84 +145,270 @@ struct GpkgMetadataCliOptions {
 fn main() -> anyhow::Result<()> {
     env_logger::init();
     let cli = Cli::parse();
+    let specification = cli
+        .attribute_specification
+        .as_ref()
+        .map(cityjson_convert::attributes::AttributeSpecification::load)
+        .transpose()?;
+    if cli.attribute_tileset.is_some()
+        && (specification.is_none() || cli.format != OutputFormat::Glb)
+    {
+        bail!("--attribute-tileset requires --attribute-specification with GLB output");
+    }
+    let selected_tiles_class = match (cli.format, specification.as_ref()) {
+        (OutputFormat::Glb, Some(specification)) => {
+            let lod = cli.attribute_tileset.as_deref().context(
+                "--attribute-tileset is required with --attribute-specification for GLB",
+            )?;
+            let class_name = specification.tiles_class(lod)?;
+            if cli
+                .glb
+                .metadata_class_name
+                .as_deref()
+                .is_some_and(|class| class != class_name)
+            {
+                bail!("--3dtiles-metadata-class conflicts with the selected Tiles projection class {class_name:?}");
+            }
+            Some(class_name.to_string())
+        }
+        _ => None,
+    };
+    if cli.format == OutputFormat::Tsv && specification.is_some() {
+        bail!("--attribute-specification is not supported with TSV output");
+    }
+    if cli.format == OutputFormat::Obj && specification.is_some() {
+        log::warn!(
+            "--attribute-specification is ignored for OBJ output, which exports geometry only"
+        );
+    }
 
     match cli.format {
-        OutputFormat::Glb => {
-            let model = read_model(&cli.input)?;
-            let options = ExportOptions {
-                native_glb_color: cli.native_glb_color,
-                metadata_class_name: cli.metadata_class_name,
-                feature_type_colors: BTreeMap::default(),
-                geometry_placement: GeometryPlacement::SourceCoordinates,
-                clip_bbox: None,
-                clip_geographic_region: None,
-                smooth_normals: cli.smooth_normals,
-                quantize_geometry: !cli.no_quantization,
-                meshopt_compression: !cli.no_meshopt_compression,
-            };
-
-            info!("Converting to GLB");
-            convert_to_glb(&model, &cli.output, &options)?;
-            info!("GLB written to {}", cli.output.display());
-        }
-        OutputFormat::Obj => {
-            let model = read_model(&cli.input)?;
-            info!("Converting to OBJ");
-            convert_to_obj(&model, &cli.output, &ObjExportOptions::default())?;
-            info!("OBJ written to {}", cli.output.display());
-        }
-        OutputFormat::Cityjson => {
-            let model = read_model(&cli.input)?;
-            info!("Converting to CityJSON");
-            convert_to_cityjson(&model, &cli.output, &JsonExportOptions::default())?;
-            info!("CityJSON written to {}", cli.output.display());
-        }
-        OutputFormat::Cityjsonseq => {
-            let (base_root, feature_models) = read_cityjsonseq_or_feature_stream(&cli.input)?;
-            if feature_models.is_empty() {
-                bail!(
-                    "--format cityjsonseq requires CityJSONSeq or CityJSONFeature-stream input; single CityJSON decomposition is not implemented"
-                );
-            }
-            info!("Converting to CityJSONSeq");
-            convert_to_cityjsonseq(
-                &base_root,
-                &feature_models,
-                &cli.output,
-                &CityJsonSeqExportOptions::default(),
-            )?;
-            info!("CityJSONSeq written to {}", cli.output.display());
-        }
-        OutputFormat::Gpkg => {
-            let model = read_model(&cli.input)?;
-            let options = GpkgExportOptions {
-                include_semantics: cli.gpkg.semantics.include_semantics,
-                include_address: cli.gpkg.address.include_address,
-                include_hierarchy: cli.gpkg.semantics.include_hierarchy,
-                include_metadata: cli.gpkg.metadata.include_source,
-                split_lod: cli.gpkg.split_lod,
-            };
-            info!("Converting to GeoPackage");
-            cityjson_convert::convert_to_gpkg(&model, &cli.output, &options)?;
-            info!("GeoPackage written to {}", cli.output.display());
-        }
-        OutputFormat::Tsv => {
-            let model = json::from_file(&cli.input)?;
-            let options = TsvExportOptions {
-                output_suffix: None,
-                include_null_rows: cli.tsv_rows.tsv_include_null_rows,
-                include_hierarchy: cli.tsv_rows.tsv_include_hierarchy,
-                include_cityjson_ordinal: cli.tsv_rows.tsv_include_cityjson_ordinal,
-                include_metadata: cli.tsv_files.tsv_include_metadata,
-                include_semantics: cli.tsv_files.tsv_include_semantics,
-                include_address: cli.tsv_files.tsv_include_address,
-            };
-            info!("Converting to TSV");
-            convert_to_tsv(&model, &cli.output, &options)?;
-            info!("TSV files written to {}", cli.output.display());
-        }
+        OutputFormat::Glb => write_glb(&cli, specification.as_ref(), selected_tiles_class)?,
+        OutputFormat::Obj => write_obj(&cli)?,
+        OutputFormat::Cityjson => write_cityjson(&cli, specification.as_ref())?,
+        OutputFormat::Cityjsonseq => write_cityjsonseq(&cli, specification.as_ref())?,
+        OutputFormat::Gpkg => write_gpkg(&cli, specification.as_ref())?,
+        OutputFormat::Tsv => write_tsv(&cli)?,
     }
     Ok(())
+}
+
+fn write_glb(
+    cli: &Cli,
+    specification: Option<&cityjson_convert::attributes::AttributeSpecification>,
+    selected_tiles_class: Option<String>,
+) -> anyhow::Result<()> {
+    let model = read_model(&cli.input)?;
+    let decisions = if let Some(specification) = specification {
+        let mut decisions = cityjson_convert::attributes::AttributeDecisions::default();
+        decisions.observe(
+            specification,
+            &model,
+            cityjson_convert::attributes::AttributeFormat::Tiles,
+            cli.attribute_tileset.as_deref(),
+        )?;
+        decisions.finalize(
+            specification,
+            cityjson_convert::attributes::AttributeFormat::Tiles,
+            cli.attribute_tileset.as_deref(),
+        )?;
+        Some(std::sync::Arc::new(decisions))
+    } else {
+        None
+    };
+    let mut options = ExportOptions {
+        native_glb_color: cli.glb.native_glb_color.clone(),
+        metadata_class_name: cli
+            .glb
+            .metadata_class_name
+            .clone()
+            .unwrap_or_else(|| "cityobject".to_string()),
+        feature_type_colors: BTreeMap::default(),
+        geometry_placement: GeometryPlacement::SourceCoordinates,
+        clip_bbox: None,
+        clip_geographic_region: None,
+        smooth_normals: cli.glb.smooth_normals,
+        quantize_geometry: !cli.glb.no_quantization,
+        meshopt_compression: !cli.glb.no_meshopt_compression,
+        attribute_specification: specification.map(|spec| std::sync::Arc::new(spec.clone())),
+        attribute_decisions: decisions,
+        attribute_tileset: cli.attribute_tileset.clone(),
+    };
+    if let Some(class_name) = selected_tiles_class {
+        options.metadata_class_name = class_name;
+    }
+    info!("Converting to GLB");
+    let diagnostics = convert_to_glb(&model, &cli.output, &options)?;
+    report_attribute_diagnostics(&diagnostics, cli.verbose);
+    info!("GLB written to {}", cli.output.display());
+    Ok(())
+}
+
+fn write_obj(cli: &Cli) -> anyhow::Result<()> {
+    let model = read_model(&cli.input)?;
+    info!("Converting to OBJ");
+    convert_to_obj(&model, &cli.output, &ObjExportOptions::default())?;
+    info!("OBJ written to {}", cli.output.display());
+    Ok(())
+}
+
+fn write_cityjson(
+    cli: &Cli,
+    specification: Option<&cityjson_convert::attributes::AttributeSpecification>,
+) -> anyhow::Result<()> {
+    let mut model = read_model(&cli.input)?;
+    let decisions = specification
+        .map(|specification| {
+            let mut decisions = cityjson_convert::attributes::AttributeDecisions::default();
+            decisions.observe(
+                specification,
+                &model,
+                cityjson_convert::attributes::AttributeFormat::CityJson,
+                None,
+            )?;
+            decisions.finalize(
+                specification,
+                cityjson_convert::attributes::AttributeFormat::CityJson,
+                None,
+            )?;
+            Ok::<_, anyhow::Error>(std::sync::Arc::new(decisions))
+        })
+        .transpose()?;
+    info!("Converting to CityJSON");
+    let diagnostics = convert_to_cityjson(
+        &mut model,
+        &cli.output,
+        &JsonExportOptions {
+            attribute_specification: specification.map(|spec| std::sync::Arc::new(spec.clone())),
+            attribute_decisions: decisions,
+            ..JsonExportOptions::default()
+        },
+    )?;
+    report_attribute_diagnostics(&diagnostics, cli.verbose);
+    info!("CityJSON written to {}", cli.output.display());
+    Ok(())
+}
+
+fn write_cityjsonseq(
+    cli: &Cli,
+    specification: Option<&cityjson_convert::attributes::AttributeSpecification>,
+) -> anyhow::Result<()> {
+    let (base_root, mut feature_models) = read_cityjsonseq_or_feature_stream(&cli.input)?;
+    if feature_models.is_empty() {
+        bail!("--format cityjsonseq requires CityJSONSeq or CityJSONFeature-stream input; single CityJSON decomposition is not implemented");
+    }
+    let decisions = specification
+        .map(|specification| {
+            let mut decisions = cityjson_convert::attributes::AttributeDecisions::default();
+            for model in &feature_models {
+                decisions.observe(
+                    specification,
+                    model,
+                    cityjson_convert::attributes::AttributeFormat::CityJson,
+                    None,
+                )?;
+            }
+            decisions.finalize(
+                specification,
+                cityjson_convert::attributes::AttributeFormat::CityJson,
+                None,
+            )?;
+            Ok::<_, anyhow::Error>(std::sync::Arc::new(decisions))
+        })
+        .transpose()?;
+    info!("Converting to CityJSONSeq");
+    let diagnostics = convert_to_cityjsonseq(
+        &base_root,
+        &mut feature_models,
+        &cli.output,
+        &CityJsonSeqExportOptions {
+            attribute_specification: specification.map(|spec| std::sync::Arc::new(spec.clone())),
+            attribute_decisions: decisions,
+            ..CityJsonSeqExportOptions::default()
+        },
+    )?;
+    report_attribute_diagnostics(&diagnostics, cli.verbose);
+    info!("CityJSONSeq written to {}", cli.output.display());
+    Ok(())
+}
+
+fn write_gpkg(
+    cli: &Cli,
+    specification: Option<&cityjson_convert::attributes::AttributeSpecification>,
+) -> anyhow::Result<()> {
+    let model = read_model(&cli.input)?;
+    let decisions = specification
+        .map(|specification| {
+            let mut decisions = cityjson_convert::attributes::AttributeDecisions::default();
+            decisions.observe_with_gpkg_options(
+                specification,
+                &model,
+                cityjson_convert::attributes::AttributeFormat::Gpkg,
+                None,
+                cli.gpkg.split_lod,
+                cli.gpkg.semantics.include_semantics,
+            )?;
+            decisions.finalize(
+                specification,
+                cityjson_convert::attributes::AttributeFormat::Gpkg,
+                None,
+            )?;
+            Ok::<_, anyhow::Error>(std::sync::Arc::new(decisions))
+        })
+        .transpose()?;
+    let options = GpkgExportOptions {
+        include_semantics: cli.gpkg.semantics.include_semantics,
+        include_address: cli.gpkg.address.include_address,
+        include_hierarchy: cli.gpkg.semantics.include_hierarchy,
+        include_metadata: cli.gpkg.metadata.include_source,
+        split_lod: cli.gpkg.split_lod,
+        attribute_projection: specification
+            .map(cityjson_convert::attributes::AttributeSpecification::gpkg_projection),
+        attribute_specification: specification.map(|spec| std::sync::Arc::new(spec.clone())),
+        attribute_decisions: decisions,
+    };
+    info!("Converting to GeoPackage");
+    let diagnostics = cityjson_convert::convert_to_gpkg(&model, &cli.output, &options)?;
+    report_attribute_diagnostics(&diagnostics, cli.verbose);
+    info!("GeoPackage written to {}", cli.output.display());
+    Ok(())
+}
+
+fn write_tsv(cli: &Cli) -> anyhow::Result<()> {
+    let model = json::from_file(&cli.input)?;
+    let options = TsvExportOptions {
+        output_suffix: None,
+        include_null_rows: cli.tsv_rows.tsv_include_null_rows,
+        include_hierarchy: cli.tsv_rows.tsv_include_hierarchy,
+        include_cityjson_ordinal: cli.tsv_rows.tsv_include_cityjson_ordinal,
+        include_metadata: cli.tsv_files.tsv_include_metadata,
+        include_semantics: cli.tsv_files.tsv_include_semantics,
+        include_address: cli.tsv_files.tsv_include_address,
+    };
+    info!("Converting to TSV");
+    convert_to_tsv(&model, &cli.output, &options)?;
+    info!("TSV files written to {}", cli.output.display());
+    Ok(())
+}
+
+fn report_attribute_diagnostics(
+    decisions: &cityjson_convert::attributes::AttributeDecisions,
+    verbose: bool,
+) {
+    for ((format, location, path, category), count) in decisions.diagnostics() {
+        warn!("attribute {category}: {format}/{location}/{path} ({count})");
+    }
+    if verbose {
+        for detail in decisions.details() {
+            warn!(
+                "attribute diagnostic: {} {} {} {} feature={}",
+                detail.format, detail.location, detail.path, detail.category, detail.feature_id
+            );
+        }
+        if decisions.details_truncated() {
+            warn!("attribute diagnostic detail limit reached (100)");
+        }
+    }
 }
 
 fn read_model(input: &Path) -> anyhow::Result<cityjson_lib::CityModel> {

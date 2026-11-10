@@ -78,7 +78,7 @@ already uses `b3_h_dak_50p`.
 
 The specs should use `b3_h_dak_50p` as the definition name and projection key,
 without a rename rule. Check the other attributes for the same problem.
-GeoPackage's column prefix, such as `attributes__b3_h_dak_50p`, remains part of
+GeoPackage's column prefix, such as `attribute__b3_h_dak_50p`, remains part of
 the table layout; the referenced attribute is still `b3_h_dak_50p`.
 
 ### Value types and storage types are separate

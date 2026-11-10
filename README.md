@@ -125,8 +125,8 @@ tyler \
     --object-type Road \
     --object-type GenericCityObject \
     --object-type Bridge \
-    --object-attributes objectid:int,bronhouder:string \
-    --3dtiles-metadata-class terrain \
+    --attribute-specification /data/attribute-specification.json \
+    --attribute-tileset lod22 \
     --grid-minz=-5 \
     --grid-maxz=300
 ```
@@ -205,15 +205,50 @@ For example:
 
 #### Attributes
 
-Attributes on the glTF features are set with the `--object-attributes` argument.
-The argument takes the attribute name and attribute value type as its value.
-The attribute name and type are separated by a colon “:” and concatenated into a single string, such as “name:type”.
-The possible value types are “string”, “int”, “float”, “bool”.
-Multiple mappings are passed as a comma-separated list.
+Use `--attribute-specification <PATH>` to select CityObject and semantic-surface
+attributes through a versioned manifest. The manifest points to one semantic
+catalogue and the format projections. Download and keep the complete bundle
+together so its relative references resolve. For 3D Tiles output, explicitly
+select the matching Tiles projection entry with `--attribute-tileset`, for
+example `lod22`. That entry also supplies the metadata class; an explicit
+`--3dtiles-metadata-class` must match it.
 
-For example:
+For example, the `Building` projection selects object values such as
+`b3_h_dak_50p`; `RoofSurface` selects semantic-surface values such as
+`b3_azimut` and `b3_hellingshoek`. To write the selected `lod22` Tiles entry:
 
-`tyler … --object-attributes bouwjaar:int,objectid:int,bagpandid:string,bgt_type:string`
+`tyler … --attribute-specification /data/attribute-specification.json --attribute-tileset lod22`
+
+Use the same manifest for CityJSON and CityJSONSeq:
+
+`tyler … --format cityjson --attribute-specification /data/attribute-specification.json`
+
+With `--gpkg-split-lod --gpkg-include-semantics`, the matching GeoPackage
+projection targets generated tables such as `building_multisurface_lod0` and
+the optional `semantics` table. The specification does not create tables.
+
+Standalone `cjconvert --format glb` uses an explicit selector and the selected
+entry's class for both CityObject and semantic-surface metadata. Its surface
+table has one row for each source semantic-surface entry in a CityObject
+geometry; polygons assigned to the same entry share that row:
+
+`cjconvert /data/city.json --output /data/city.glb --format glb --attribute-specification /data/attribute-specification.json --attribute-tileset lod22`
+
+Invalid manifests and conflicting projection definitions fail before output
+files are changed. Input values that cannot use a preferred conversion or
+storage keep their original values as a whole-field fallback and produce
+warnings. Missing values are preserved; `nullable: false` reports them but
+does not add defaults. Date and datetime formats use Chrono/strftime syntax,
+and numeric precision uses round-half-to-even without trailing zero padding.
+When GLB cannot safely encode missing values with the declared marker, the
+whole field uses compact JSON text: `null` stays `null`, an empty string becomes
+`"\"\""`, and the literal string `null` becomes `"\"null\""`. `--verbose`
+prints up to 100 individual occurrences, followed by one cap message; aggregate
+counts continue for the full scan. For tiled exports, aggregate counts follow
+produced tile records: a source feature repeated in separate tile jobs is
+counted once per tile occurrence, while duplicate source records within one job
+are counted only for the canonical record written there. TSV exports all input attributes and ignores
+specification formatting; OBJ exports geometry only.
 
 Some datasets, such as 3DBAG or roofer exports, store the attributes on a parent `Building`
 while the geometry lives on the child `BuildingPart`. In that case, enable

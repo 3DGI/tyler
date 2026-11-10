@@ -67,7 +67,7 @@ needed. JSON Schema `$ref` does not automatically link or load these data files.
 Use the actual input name in semantic definitions and projection references.
 Do not silently rename attributes. For example, use `b3_h_dak_50p` throughout,
 rather than `b3_h_50p` with an output alias. Normal layout prefixes such as
-GeoPackage's `attributes__` remain part of column naming.
+GeoPackage's `attribute__` remain part of column naming.
 
 Keep semantic `int`, `float`, `bool`, `string`, `date`, `datetime` and `array`
 types. Keep storage types in projections. `INTEGER` alone does not say whether

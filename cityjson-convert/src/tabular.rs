@@ -346,6 +346,27 @@ impl ColumnOrigin {
     }
 }
 
+impl ColumnSchema<'_> {
+    /// Applies a projected root name while retaining escaped flattened suffixes.
+    #[must_use]
+    pub(crate) fn projected_name_with_root(&self, root_name: &str) -> String {
+        let mut output = root_name.to_string();
+        for segment in self.path.iter().skip(1) {
+            output.push_str("__");
+            push_escaped_path_segment(&mut output, segment);
+        }
+        output
+    }
+}
+
+/// Builds the layout name for a root attribute using the tabular naming rules.
+#[must_use]
+pub(crate) fn attribute_column_name(key: &str) -> String {
+    let mut output = String::new();
+    build_column_name(&mut output, ColumnOrigin::Attributes, &[key]);
+    output
+}
+
 /// Logical type of a dynamic column or nested container item.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LogicalType<'model> {
@@ -420,6 +441,29 @@ impl<'model> CityObjectRow<'_, 'model> {
     #[must_use]
     pub fn cityobject_type_name(&self) -> impl Display + '_ {
         self.cityobject_type
+    }
+
+    /// Returns the original, unflattened `CityObject` attribute value.
+    #[must_use]
+    pub(crate) fn source_attribute(&self, name: &str) -> Option<&'model OwnedAttributeValue> {
+        self.attributes?.get(name)
+    }
+
+    /// Returns the original source value at one flattened attribute path.
+    #[must_use]
+    pub(crate) fn source_attribute_path(
+        &self,
+        path: &[&str],
+    ) -> Option<&'model OwnedAttributeValue> {
+        let (root, nested) = path.split_first()?;
+        let mut value = self.source_attribute(root)?;
+        for segment in nested {
+            let OwnedAttributeValue::Map(values) = value else {
+                return None;
+            };
+            value = values.get(*segment)?;
+        }
+        Some(value)
     }
 
     /// Resolves the value at `index`.
@@ -756,6 +800,29 @@ impl<'table, 'model> SemanticPrimitiveRowRef<'table, 'model> {
     #[must_use]
     pub fn fixed(&self) -> &'table SemanticPrimitiveRow<'model> {
         self.row
+    }
+
+    /// Returns the original, unflattened semantic attribute value.
+    #[must_use]
+    pub(crate) fn source_attribute(&self, name: &str) -> Option<&'model OwnedAttributeValue> {
+        self.row.attributes?.get(name)
+    }
+
+    /// Returns the original source value at one flattened semantic attribute path.
+    #[must_use]
+    pub(crate) fn source_attribute_path(
+        &self,
+        path: &[&str],
+    ) -> Option<&'model OwnedAttributeValue> {
+        let (root, nested) = path.split_first()?;
+        let mut value = self.source_attribute(root)?;
+        for segment in nested {
+            let OwnedAttributeValue::Map(values) = value else {
+                return None;
+            };
+            value = values.get(*segment)?;
+        }
+        Some(value)
     }
 
     /// Resolves the semantic attribute value at `index`.

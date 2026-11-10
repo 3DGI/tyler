@@ -6,9 +6,12 @@ use std::fs::File;
 use std::io::Write;
 use std::path::Path;
 
+use crate::attributes::{
+    AttributeDecisions, AttributeFieldDecision, AttributeFormat, AttributeSpecification,
+};
 use crate::triangle_mesh::{build_triangle_mesh, TriangleMeshOptions};
 use crate::{ExportOptions, GeographicClipRegion, GeometryPlacement};
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use cityjson_lib::cityjson_types::v2_0::{AttributeValue, CityObject};
 use cityjson_lib::ops::Transformer;
 use cityjson_lib::CityModel;
@@ -92,11 +95,26 @@ pub fn write_city_model_glb<P: AsRef<Path>>(
     output_path: P,
     options: &ExportOptions,
 ) -> Result<()> {
+    if let (Some(specification), Some(lod)) = (
+        options.attribute_specification.as_deref(),
+        options.attribute_tileset.as_deref(),
+    ) {
+        validate_metadata_property_names(specification, lod)?;
+    }
     let coordinate_transform = CoordinateTransform::from_model(model, options)?;
     let clip_volume = ClipVolume::from_options(options)?;
-    let mut collector =
-        MeshCollector::new(coordinate_transform, options.smooth_normals, clip_volume);
-    collector.add_model(model)?;
+    let mut collector = MeshCollector::new(
+        coordinate_transform,
+        options.smooth_normals,
+        clip_volume,
+        options.attribute_specification.is_some(),
+    );
+    collector.add_model(
+        model,
+        options.attribute_specification.as_deref(),
+        options.attribute_decisions.as_deref(),
+        options.attribute_tileset.as_deref(),
+    )?;
     let processed = collector.finish()?;
     debug!(
         "Processed {} vertices and {} indices for the output GLB",
@@ -106,12 +124,39 @@ pub fn write_city_model_glb<P: AsRef<Path>>(
     processed.write_glb(output_path, options)
 }
 
+pub(crate) fn validate_metadata_property_names(
+    specification: &AttributeSpecification,
+    tileset_lod: &str,
+) -> Result<()> {
+    let class_name = specification.tiles_class(tileset_lod)?;
+    ensure!(
+        valid_metadata_id(class_name),
+        "Tiles class ID {class_name:?} must match [A-Za-z_][A-Za-z0-9_]*"
+    );
+    for name in specification.tiles_properties(tileset_lod)?.keys() {
+        ensure!(
+            valid_metadata_id(name),
+            "Tiles property ID {name:?} must match [A-Za-z_][A-Za-z0-9_]*"
+        );
+    }
+    Ok(())
+}
+
+fn valid_metadata_id(name: &str) -> bool {
+    let mut characters = name.chars();
+    characters
+        .next()
+        .is_some_and(|character| character == '_' || character.is_ascii_alphabetic())
+        && characters.all(|character| character == '_' || character.is_ascii_alphanumeric())
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 #[repr(C)]
 struct Vertex {
     position: [f32; 3],
     normal: [f32; 3],
     feature_id: u32,
+    surface_feature_id: u32,
 }
 
 impl DecodePosition for Vertex {
@@ -291,8 +336,9 @@ impl FeatureIdBuffer {
 enum MetadataValue {
     Bool(bool),
     Int(i32),
-    Float(f32),
+    Float(f64),
     String(String),
+    Json(JsonValue),
 }
 
 #[derive(Clone, Debug)]
@@ -305,6 +351,7 @@ struct FeatureRecord {
 #[derive(Clone, Copy, Debug)]
 struct SourceTriangle {
     feature_id: u32,
+    surface_feature_id: u32,
     source_positions: [[f64; 3]; 3],
     local_positions: [[f32; 3]; 3],
     face_normal: [f32; 3],
@@ -351,6 +398,7 @@ struct ProcessedPrimitiveMesh {
 struct ProcessedScene {
     primitives: Vec<ProcessedPrimitiveMesh>,
     features: Vec<FeatureRecord>,
+    surface_features: Vec<FeatureRecord>,
     center: [f32; 3],
     node_translation_base: [f32; 3],
     bounds: Option<Bounds>,
@@ -358,10 +406,12 @@ struct ProcessedScene {
 
 struct MeshCollector {
     features: Vec<FeatureRecord>,
+    surface_features: Vec<FeatureRecord>,
     primitives: BTreeMap<String, RawPrimitiveMesh>,
     coordinate_transform: CoordinateTransform,
     smooth_normals: bool,
     clip_volume: Option<ClipVolume>,
+    preserve_complex_attributes: bool,
 }
 
 struct CoordinateTransform {
@@ -390,6 +440,13 @@ struct SmoothVertexKey {
     feature_id: u32,
 }
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct PrimitiveVertexKey {
+    position_bits: [u32; 3],
+    feature_id: u32,
+    surface_feature_id: u32,
+}
+
 #[derive(Clone, Debug)]
 struct CachedProjTransform {
     transformer: Transformer,
@@ -412,6 +469,7 @@ struct VertexAccessors {
     positions: json::Index<json::Accessor>,
     normals: json::Index<json::Accessor>,
     feature_ids: Option<json::Index<json::Accessor>>,
+    surface_feature_ids: Option<json::Index<json::Accessor>>,
 }
 
 #[derive(Clone, Debug)]
@@ -419,6 +477,7 @@ struct PrimitiveEncoding {
     feature_type: String,
     primitive: json::mesh::Primitive,
     feature_count: usize,
+    surface_feature_count: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -431,7 +490,16 @@ struct StructuralMetadataColumn {
 struct StructuralMetadataExtension {
     class_name: String,
     columns: BTreeMap<String, StructuralMetadataColumn>,
+    surface_columns: Option<BTreeMap<String, StructuralMetadataColumn>>,
     feature_count: usize,
+    surface_feature_count: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AttributeProjectionOptions<'a> {
+    specification: Option<&'a AttributeSpecification>,
+    decisions: Option<&'a AttributeDecisions>,
+    tileset_lod: Option<&'a str>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -538,6 +606,7 @@ struct QuantizedPrimitiveMesh {
     positions: Vec<QuantizedPosition>,
     normals: Vec<QuantizedNormal>,
     feature_ids: Vec<u32>,
+    surface_feature_ids: Vec<u32>,
     indices: IndexBuffer,
     position_bounds: QuantizedBounds,
 }
@@ -553,6 +622,7 @@ struct QuantizedScene {
     position_scale: f32,
     center: [f32; 3],
     features: Vec<FeatureRecord>,
+    surface_features: Vec<FeatureRecord>,
 }
 
 impl SmoothVertexKey {
@@ -868,17 +938,31 @@ impl MeshCollector {
         coordinate_transform: CoordinateTransform,
         smooth_normals: bool,
         clip_volume: Option<ClipVolume>,
+        preserve_complex_attributes: bool,
     ) -> Self {
         Self {
             features: Vec::new(),
+            surface_features: Vec::new(),
             primitives: BTreeMap::new(),
             coordinate_transform,
             smooth_normals,
             clip_volume,
+            preserve_complex_attributes,
         }
     }
 
-    fn add_model(&mut self, model: &CityModel) -> Result<()> {
+    fn add_model(
+        &mut self,
+        model: &CityModel,
+        specification: Option<&AttributeSpecification>,
+        decisions: Option<&AttributeDecisions>,
+        tileset_lod: Option<&str>,
+    ) -> Result<()> {
+        let include_surface_metadata = specification
+            .and_then(|specification| {
+                tileset_lod.and_then(|lod| specification.tiles_properties(lod).ok())
+            })
+            .is_some_and(|properties| !properties.is_empty());
         let mesh = build_triangle_mesh(model, &TriangleMeshOptions::default())?;
         for object in mesh.objects {
             let Some(cityobject) = model.cityobjects().get(object.handle) else {
@@ -886,11 +970,41 @@ impl MeshCollector {
             };
             let feature_index =
                 u32::try_from(self.features.len()).expect("feature count within u32 range");
+            let surface_feature_base = u32::try_from(self.surface_features.len())
+                .context("surface feature count exceeds u32 range")?;
             self.features.push(FeatureRecord {
-                object_id: object.object_id,
+                object_id: object.object_id.clone(),
                 feature_type: object.feature_type.clone(),
-                attributes: Self::collect_feature_attributes(model, cityobject),
+                attributes: Self::collect_feature_attributes(
+                    model,
+                    cityobject,
+                    self.preserve_complex_attributes,
+                    specification,
+                    decisions,
+                    tileset_lod,
+                )?,
             });
+            if include_surface_metadata {
+                for (surface_index, semantic_handle) in
+                    object.surface_features.iter().copied().enumerate()
+                {
+                    let Some(semantic) = model.get_semantic(semantic_handle) else {
+                        continue;
+                    };
+                    let attributes = Self::collect_semantic_attributes(
+                        semantic,
+                        self.preserve_complex_attributes,
+                        specification,
+                        decisions,
+                        tileset_lod,
+                    )?;
+                    self.surface_features.push(FeatureRecord {
+                        object_id: format!("{}:surface:{surface_index}", object.object_id),
+                        feature_type: object.feature_type.clone(),
+                        attributes,
+                    });
+                }
+            }
             let primitive = self
                 .primitives
                 .entry(object.feature_type.clone())
@@ -901,8 +1015,22 @@ impl MeshCollector {
                     .map(|position| self.coordinate_transform.transform_position(position))
                     .into_iter()
                     .collect::<Result<Vec<_>>>()?;
+                let surface_feature_id = if include_surface_metadata {
+                    triangle
+                        .surface_feature_id
+                        .map(|feature_id| {
+                            surface_feature_base
+                                .checked_add(feature_id)
+                                .context("semantic surface feature ID exceeds u32 range")
+                        })
+                        .transpose()?
+                        .unwrap_or(u32::MAX)
+                } else {
+                    u32::MAX
+                };
                 primitive.add_triangle(
                     feature_index,
+                    surface_feature_id,
                     triangle.source_positions,
                     [local_positions[0], local_positions[1], local_positions[2]],
                     Self::compute_face_normal,
@@ -923,30 +1051,113 @@ impl MeshCollector {
         cityobject: &CityObject<
             cityjson_lib::cityjson_types::resources::storage::OwnedStringStorage,
         >,
-    ) -> BTreeMap<String, MetadataValue> {
-        let mut attributes = Self::extract_attributes(cityobject);
-        if !attributes.is_empty() {
-            return attributes;
+        preserve_complex_attributes: bool,
+        specification: Option<&AttributeSpecification>,
+        decisions: Option<&AttributeDecisions>,
+        tileset_lod: Option<&str>,
+    ) -> Result<BTreeMap<String, MetadataValue>> {
+        let mut attributes = Self::extract_attributes(cityobject, preserve_complex_attributes);
+        if attributes.is_empty() && specification.is_none() {
+            if let Some(parent_handle) = cityobject
+                .parents()
+                .and_then(|parents| parents.first())
+                .copied()
+            {
+                if let Some(parent) = model.cityobjects().get(parent_handle) {
+                    attributes = Self::extract_attributes(parent, preserve_complex_attributes);
+                }
+            }
         }
+        if let Some(specification) = specification {
+            let properties = specification.tiles_properties(
+                tileset_lod.context("GLB attribute specification requires a Tileset LoD")?,
+            )?;
+            attributes.retain(|name, _| properties.contains_key(name));
+            for (name, value) in &mut attributes {
+                if decisions
+                    .and_then(|decisions| decisions.field(AttributeFormat::Tiles, "*", name))
+                    .is_some_and(AttributeFieldDecision::json_fallback)
+                {
+                    continue;
+                }
+                let Some(projection) = properties.get(name) else {
+                    continue;
+                };
+                if let Some(converted) = specification.convert_attribute_value(
+                    name,
+                    &metadata_value_to_json(value),
+                    projection,
+                ) {
+                    if let Some(converted) = metadata_value_from_json(converted) {
+                        *value = converted;
+                    }
+                }
+            }
+        }
+        Ok(attributes)
+    }
 
-        let Some(parent_handle) = cityobject
-            .parents()
-            .and_then(|parents| parents.first())
-            .copied()
-        else {
-            return attributes;
+    fn collect_semantic_attributes(
+        semantic: &cityjson_lib::cityjson_types::v2_0::Semantic<
+            cityjson_lib::cityjson_types::resources::storage::OwnedStringStorage,
+        >,
+        preserve_complex_attributes: bool,
+        specification: Option<&AttributeSpecification>,
+        decisions: Option<&AttributeDecisions>,
+        tileset_lod: Option<&str>,
+    ) -> Result<BTreeMap<String, MetadataValue>> {
+        let mut attributes =
+            Self::extract_attribute_map(semantic.attributes(), preserve_complex_attributes);
+        if let Some(specification) = specification {
+            let properties = specification.tiles_properties(
+                tileset_lod.context("GLB attribute specification requires a Tileset LoD")?,
+            )?;
+            attributes.retain(|name, _| properties.contains_key(name));
+            for (name, value) in &mut attributes {
+                if decisions
+                    .and_then(|decisions| decisions.field(AttributeFormat::Tiles, "*", name))
+                    .is_some_and(AttributeFieldDecision::json_fallback)
+                {
+                    continue;
+                }
+                let Some(projection) = properties.get(name) else {
+                    continue;
+                };
+                if let Some(converted) = specification.convert_attribute_value(
+                    name,
+                    &metadata_value_to_json(value),
+                    projection,
+                ) {
+                    if let Some(converted) = metadata_value_from_json(converted) {
+                        *value = converted;
+                    }
+                }
+            }
+        }
+        Ok(attributes)
+    }
+
+    fn extract_attribute_map(
+        attributes: Option<&cityjson_lib::cityjson_types::v2_0::OwnedAttributes>,
+        preserve_complex_attributes: bool,
+    ) -> BTreeMap<String, MetadataValue> {
+        let mut output = BTreeMap::new();
+        let Some(attributes) = attributes else {
+            return output;
         };
-        let Some(parent) = model.cityobjects().get(parent_handle) else {
-            return attributes;
-        };
-        attributes = Self::extract_attributes(parent);
-        attributes
+        for (name, value) in attributes.iter() {
+            if let Some(value) = Self::convert_attribute_value(value, preserve_complex_attributes) {
+                output.insert(name.clone(), value);
+            }
+        }
+        output
     }
 
     fn extract_attributes(
         cityobject: &CityObject<
             cityjson_lib::cityjson_types::resources::storage::OwnedStringStorage,
         >,
+        preserve_complex_attributes: bool,
     ) -> BTreeMap<String, MetadataValue> {
         let mut attributes = BTreeMap::new();
         let Some(cityjson_attributes) = cityobject.attributes() else {
@@ -954,7 +1165,8 @@ impl MeshCollector {
         };
 
         for (name, value) in cityjson_attributes.iter() {
-            let Some(value) = Self::convert_attribute_value(value) else {
+            let Some(value) = Self::convert_attribute_value(value, preserve_complex_attributes)
+            else {
                 continue;
             };
             attributes.insert(name.clone(), value);
@@ -967,23 +1179,79 @@ impl MeshCollector {
         value: &AttributeValue<
             cityjson_lib::cityjson_types::resources::storage::OwnedStringStorage,
         >,
+        preserve_complex_attributes: bool,
     ) -> Option<MetadataValue> {
         match value {
             AttributeValue::Bool(value) => Some(MetadataValue::Bool(*value)),
-            AttributeValue::Unsigned(value) => i32::try_from(*value).ok().map(MetadataValue::Int),
-            AttributeValue::Integer(value) => i32::try_from(*value).ok().map(MetadataValue::Int),
+            AttributeValue::Unsigned(value) => i32::try_from(*value)
+                .ok()
+                .map(MetadataValue::Int)
+                .or_else(|| {
+                    preserve_complex_attributes
+                        .then_some(*value)
+                        .and_then(|value| {
+                            Self::attribute_value_to_json(&AttributeValue::Unsigned(value))
+                                .map(MetadataValue::Json)
+                        })
+                }),
+            AttributeValue::Integer(value) => i32::try_from(*value)
+                .ok()
+                .map(MetadataValue::Int)
+                .or_else(|| {
+                    preserve_complex_attributes
+                        .then_some(*value)
+                        .and_then(|value| {
+                            Self::attribute_value_to_json(&AttributeValue::Integer(value))
+                                .map(MetadataValue::Json)
+                        })
+                }),
             AttributeValue::Float(value) => {
-                if value.is_finite()
+                if preserve_complex_attributes {
+                    Some(MetadataValue::Float(*value))
+                } else if value.is_finite()
                     && *value >= f64::from(f32::MIN)
                     && *value <= f64::from(f32::MAX)
                 {
                     #[allow(clippy::cast_possible_truncation)]
-                    Some(MetadataValue::Float(*value as f32))
+                    Some(MetadataValue::Float(f64::from(*value as f32)))
                 } else {
                     None
                 }
             }
             AttributeValue::String(value) => Some(MetadataValue::String(value.clone())),
+            AttributeValue::Null | AttributeValue::Vec(_) | AttributeValue::Map(_)
+                if preserve_complex_attributes =>
+            {
+                Self::attribute_value_to_json(value).map(MetadataValue::Json)
+            }
+            _ => None,
+        }
+    }
+
+    fn attribute_value_to_json(
+        value: &AttributeValue<
+            cityjson_lib::cityjson_types::resources::storage::OwnedStringStorage,
+        >,
+    ) -> Option<JsonValue> {
+        match value {
+            AttributeValue::Null => Some(JsonValue::Null),
+            AttributeValue::Bool(value) => Some(JsonValue::Bool(*value)),
+            AttributeValue::Unsigned(value) => Some(JsonValue::from(*value)),
+            AttributeValue::Integer(value) => Some(JsonValue::from(*value)),
+            AttributeValue::Float(value) => {
+                serde_json::Number::from_f64(*value).map(JsonValue::Number)
+            }
+            AttributeValue::String(value) => Some(JsonValue::String(value.clone())),
+            AttributeValue::Vec(values) => values
+                .iter()
+                .map(Self::attribute_value_to_json)
+                .collect::<Option<Vec<_>>>()
+                .map(JsonValue::Array),
+            AttributeValue::Map(values) => values
+                .iter()
+                .map(|(key, value)| Some((key.clone(), Self::attribute_value_to_json(value)?)))
+                .collect::<Option<JsonMap<_, _>>>()
+                .map(JsonValue::Object),
             _ => None,
         }
     }
@@ -1009,6 +1277,7 @@ impl RawPrimitiveMesh {
     fn add_triangle<F>(
         &mut self,
         feature_id: u32,
+        surface_feature_id: u32,
         source_positions: [[f64; 3]; 3],
         local_positions: [[f32; 3]; 3],
         compute_face_normal: F,
@@ -1020,6 +1289,7 @@ impl RawPrimitiveMesh {
             compute_face_normal(local_positions[0], local_positions[1], local_positions[2]);
         self.triangles.push(SourceTriangle {
             feature_id,
+            surface_feature_id,
             source_positions,
             local_positions,
             face_normal,
@@ -1108,6 +1378,7 @@ impl RawPrimitiveMesh {
                             positions[corner],
                             normals[corner],
                             triangle.feature_id,
+                            triangle.surface_feature_id,
                             &mut vertex_map,
                         );
                         built.indices.push(
@@ -1123,6 +1394,7 @@ impl RawPrimitiveMesh {
                             position: positions[corner],
                             normal: normals[corner],
                             feature_id: triangle.feature_id,
+                            surface_feature_id: triangle.surface_feature_id,
                         });
                     }
                     built
@@ -1193,9 +1465,14 @@ impl BuiltPrimitiveMesh {
         position: [f32; 3],
         normal: [f32; 3],
         feature_id: u32,
-        vertex_map: &mut HashMap<SmoothVertexKey, usize>,
+        surface_feature_id: u32,
+        vertex_map: &mut HashMap<PrimitiveVertexKey, usize>,
     ) -> usize {
-        let key = SmoothVertexKey::new(position, feature_id);
+        let key = PrimitiveVertexKey {
+            position_bits: position.map(f32::to_bits),
+            feature_id,
+            surface_feature_id,
+        };
         if let Some(index) = vertex_map.get(&key).copied() {
             return index;
         }
@@ -1205,6 +1482,7 @@ impl BuiltPrimitiveMesh {
             position,
             normal,
             feature_id,
+            surface_feature_id,
         });
         vertex_map.insert(key, index);
         index
@@ -1364,6 +1642,7 @@ impl ProcessedScene {
     fn from_collector(collector: MeshCollector) -> Result<Self> {
         let MeshCollector {
             features,
+            surface_features,
             primitives,
             coordinate_transform,
             smooth_normals,
@@ -1430,6 +1709,7 @@ impl ProcessedScene {
         Ok(Self {
             primitives: processed_primitives,
             features: processed_features,
+            surface_features,
             center,
             node_translation_base: coordinate_transform.node_translation_base,
             bounds: has_final_vertices.then_some(final_bounds),
@@ -1520,23 +1800,36 @@ impl ProcessedScene {
         let Self {
             primitives,
             features,
+            surface_features,
             node_translation_base,
             center,
             ..
         } = self;
         let mut buffer_builder = BufferBuilder::default();
+        let structural_metadata = StructuralMetadataExtension::from_features(
+            &features,
+            &surface_features,
+            &mut buffer_builder,
+            &options.metadata_class_name,
+            options.meshopt_compression,
+            AttributeProjectionOptions {
+                specification: options.attribute_specification.as_deref(),
+                decisions: options.attribute_decisions.as_deref(),
+                tileset_lod: options.attribute_tileset.as_deref(),
+            },
+        )?;
         let primitive_encodings = encode_primitives_raw(
             &primitives,
             &mut buffer_builder,
             options.meshopt_compression,
+            structural_metadata
+                .as_ref()
+                .filter(|metadata| metadata.surface_columns.is_some())
+                .map(|metadata| u32::try_from(metadata.surface_feature_count))
+                .transpose()
+                .context("surface feature table count exceeds u32 range")?,
         )?;
         let materials = build_materials(&primitive_encodings, options)?;
-        let structural_metadata = StructuralMetadataExtension::from_features(
-            &features,
-            &mut buffer_builder,
-            &options.metadata_class_name,
-            options.meshopt_compression,
-        )?;
 
         Ok(build_encoded_glb(
             buffer_builder,
@@ -1611,6 +1904,7 @@ impl QuantizedScene {
             position_scale,
             center,
             features: scene.features,
+            surface_features: scene.surface_features,
         })
     }
 
@@ -1620,20 +1914,33 @@ impl QuantizedScene {
             position_scale,
             center,
             features,
+            surface_features,
         } = self;
         let mut buffer_builder = BufferBuilder::default();
+        let structural_metadata = StructuralMetadataExtension::from_features(
+            &features,
+            &surface_features,
+            &mut buffer_builder,
+            &options.metadata_class_name,
+            options.meshopt_compression,
+            AttributeProjectionOptions {
+                specification: options.attribute_specification.as_deref(),
+                decisions: options.attribute_decisions.as_deref(),
+                tileset_lod: options.attribute_tileset.as_deref(),
+            },
+        )?;
         let primitive_encodings = encode_quantized_primitives(
             &primitives,
             &mut buffer_builder,
             options.meshopt_compression,
+            structural_metadata
+                .as_ref()
+                .filter(|metadata| metadata.surface_columns.is_some())
+                .map(|metadata| u32::try_from(metadata.surface_feature_count))
+                .transpose()
+                .context("surface feature table count exceeds u32 range")?,
         )?;
         let materials = build_materials(&primitive_encodings, options)?;
-        let structural_metadata = StructuralMetadataExtension::from_features(
-            &features,
-            &mut buffer_builder,
-            &options.metadata_class_name,
-            options.meshopt_compression,
-        )?;
 
         Ok(build_encoded_glb(
             buffer_builder,
@@ -1687,6 +1994,11 @@ impl ProcessedPrimitiveMesh {
                 .iter()
                 .map(|vertex| vertex.feature_id)
                 .collect(),
+            surface_feature_ids: self
+                .vertices
+                .iter()
+                .map(|vertex| vertex.surface_feature_id)
+                .collect(),
             indices: self.select_index_buffer()?,
             position_bounds,
         })
@@ -1717,14 +2029,14 @@ fn build_encoded_glb(
     meshopt_compression: bool,
     structural_metadata: Option<&StructuralMetadataExtension>,
 ) -> EncodedGlb {
-    let has_structural_metadata = structural_metadata.is_some();
     let mesh = json::Mesh {
         primitives: primitive_encodings
             .into_iter()
             .map(|mut encoding| {
                 encoding.primitive.extensions = Some(mesh_feature_extensions(
                     encoding.feature_count,
-                    has_structural_metadata,
+                    encoding.surface_feature_count,
+                    structural_metadata,
                 ));
                 encoding.primitive
             })
@@ -1890,6 +2202,7 @@ fn encode_primitives_raw(
     primitives: &[ProcessedPrimitiveMesh],
     buffer_builder: &mut BufferBuilder,
     meshopt_compression: bool,
+    null_surface_feature_id: Option<u32>,
 ) -> Result<Vec<PrimitiveEncoding>> {
     let mut primitive_encodings = Vec::with_capacity(primitives.len());
     for (material_index, primitive) in primitives.iter().enumerate() {
@@ -1900,6 +2213,7 @@ fn encode_primitives_raw(
             &bounds,
             meshopt_compression,
             true,
+            null_surface_feature_id,
         )?;
         let index_buffer = primitive.select_index_buffer()?;
         let index_accessor = buffer_builder.push_indices(
@@ -1920,6 +2234,13 @@ fn encode_primitives_raw(
                 .map(|vertex| vertex.feature_id)
                 .collect::<BTreeSet<_>>()
                 .len(),
+            surface_feature_count: primitive
+                .vertices
+                .iter()
+                .map(|vertex| vertex.surface_feature_id)
+                .filter(|feature_id| *feature_id != u32::MAX)
+                .collect::<BTreeSet<_>>()
+                .len(),
         });
     }
     Ok(primitive_encodings)
@@ -1929,13 +2250,17 @@ fn encode_quantized_primitives(
     primitives: &[QuantizedPrimitiveMesh],
     buffer_builder: &mut BufferBuilder,
     meshopt_compression: bool,
+    null_surface_feature_id: Option<u32>,
 ) -> Result<Vec<PrimitiveEncoding>> {
     let mut primitive_encodings = Vec::with_capacity(primitives.len());
     for (material_index, primitive) in primitives.iter().enumerate() {
+        let surface_feature_ids = null_surface_feature_id
+            .map(|null_id| (primitive.surface_feature_ids.as_slice(), null_id));
         let vertex_accessors = buffer_builder.push_quantized_vertices(
             &primitive.positions,
             &primitive.normals,
             &primitive.feature_ids,
+            surface_feature_ids,
             &primitive.position_bounds,
             meshopt_compression,
         )?;
@@ -1955,6 +2280,13 @@ fn encode_quantized_primitives(
                 .feature_ids
                 .iter()
                 .copied()
+                .collect::<BTreeSet<_>>()
+                .len(),
+            surface_feature_count: primitive
+                .surface_feature_ids
+                .iter()
+                .copied()
+                .filter(|feature_id| *feature_id != u32::MAX)
                 .collect::<BTreeSet<_>>()
                 .len(),
         });
@@ -1980,6 +2312,14 @@ fn build_primitive(
         attributes.insert(
             json::validation::Checked::Valid(json::mesh::Semantic::Extras(
                 "FEATURE_ID_0".to_string(),
+            )),
+            feature_ids,
+        );
+    }
+    if let Some(feature_ids) = vertex_accessors.surface_feature_ids {
+        attributes.insert(
+            json::validation::Checked::Valid(json::mesh::Semantic::Extras(
+                "FEATURE_ID_1".to_string(),
             )),
             feature_ids,
         );
@@ -2047,6 +2387,9 @@ fn build_structural_metadata_columns(
     features: &[FeatureRecord],
     buffer_builder: &mut BufferBuilder,
     meshopt_compression: bool,
+    specification: Option<&AttributeSpecification>,
+    decisions: Option<&AttributeDecisions>,
+    tileset_lod: Option<&str>,
 ) -> Result<BTreeMap<String, StructuralMetadataColumn>> {
     let mut column_types = BTreeMap::<String, &'static str>::new();
     for feature in features {
@@ -2056,11 +2399,14 @@ fn build_structural_metadata_columns(
                 MetadataValue::Int(_) => "int",
                 MetadataValue::Float(_) => "float",
                 MetadataValue::String(_) => "string",
+                MetadataValue::Json(_) => "json",
             };
             column_types
                 .entry(name.clone())
                 .and_modify(|existing| {
-                    if *existing != kind {
+                    if *existing == "json" || kind == "json" {
+                        *existing = "json";
+                    } else if *existing != kind {
                         *existing = if *existing == "string" || kind == "string" {
                             "string"
                         } else if *existing == "float" || kind == "float" {
@@ -2074,29 +2420,109 @@ fn build_structural_metadata_columns(
         }
     }
 
+    let projection = specification
+        .zip(tileset_lod)
+        .map(|(specification, lod)| specification.tiles_properties(lod))
+        .transpose()?;
+    if let Some(projection) = projection {
+        for name in projection.keys() {
+            let globally_present = decisions
+                .and_then(|decisions| decisions.field(AttributeFormat::Tiles, "*", name))
+                .is_some_and(AttributeFieldDecision::has_present);
+            if globally_present {
+                column_types.entry(name.clone()).or_insert("json");
+            }
+        }
+    }
     let mut columns = BTreeMap::new();
     let mut property_names = BTreeSet::new();
     for (name, kind) in column_types {
-        let column = match kind {
-            "bool" => build_bool_metadata_column(&name, features, buffer_builder),
-            "int" => {
-                build_int_metadata_column(&name, features, buffer_builder, meshopt_compression)?
-            }
-            "float" => {
-                build_float_metadata_column(&name, features, buffer_builder, meshopt_compression)?
-            }
-            "string" => match build_string_metadata_column(
-                &name,
-                features,
-                buffer_builder,
-                meshopt_compression,
-            )? {
-                Some(column) => column,
-                None => continue,
-            },
-            _ => continue,
+        let projected = projection.and_then(|projection| projection.get(&name));
+        if specification.is_some() && projected.is_none() {
+            continue;
+        }
+        let field = match (specification, decisions) {
+            (Some(_), Some(decisions)) => Some(
+                decisions
+                    .field(AttributeFormat::Tiles, "*", &name)
+                    .with_context(|| format!("resolved Tiles decision missing for {name:?}"))?,
+            ),
+            (Some(_), None) => bail!("GLB Tiles decisions must be resolved before writing"),
+            (None, _) => None,
         };
-        columns.insert(metadata_property_name(&name, &mut property_names), column);
+        if specification.is_some() && !field.is_some_and(AttributeFieldDecision::has_present) {
+            continue;
+        }
+        let forced_json = if specification.is_some() {
+            field.is_some_and(|field| {
+                field.json_fallback()
+                    || field.json_encoding()
+                    || (field.has_missing() && !field.missing_marker_safe())
+            }) || projected
+                .and_then(|property| property.get("encoding"))
+                .and_then(JsonValue::as_str)
+                == Some("json")
+        } else {
+            kind == "json"
+        };
+        let column = if forced_json {
+            build_json_metadata_column(&name, features, buffer_builder, meshopt_compression)?
+        } else if let Some(projected) = projected {
+            if projected.get("shape").and_then(JsonValue::as_str) == Some("array") {
+                build_array_metadata_column(
+                    &name,
+                    features,
+                    projected,
+                    field,
+                    buffer_builder,
+                    meshopt_compression,
+                )?
+            } else {
+                build_projected_scalar_metadata_column(
+                    &name,
+                    features,
+                    projected,
+                    field,
+                    buffer_builder,
+                    meshopt_compression,
+                )?
+            }
+        } else {
+            match kind {
+                "bool" => build_bool_metadata_column(&name, features, buffer_builder),
+                "int" => {
+                    build_int_metadata_column(&name, features, buffer_builder, meshopt_compression)?
+                }
+                "float" => build_float_metadata_column(
+                    &name,
+                    features,
+                    buffer_builder,
+                    meshopt_compression,
+                )?,
+                "string" => match build_string_metadata_column(
+                    &name,
+                    features,
+                    buffer_builder,
+                    meshopt_compression,
+                )? {
+                    Some(column) => column,
+                    None => continue,
+                },
+                "json" => build_json_metadata_column(
+                    &name,
+                    features,
+                    buffer_builder,
+                    meshopt_compression,
+                )?,
+                _ => continue,
+            }
+        };
+        let property_name = if specification.is_some() {
+            name
+        } else {
+            metadata_property_name(&name, &mut property_names)
+        };
+        columns.insert(property_name, column);
     }
 
     Ok(columns)
@@ -2128,6 +2554,476 @@ fn metadata_property_name(name: &str, used_names: &mut BTreeSet<String>) -> Stri
     }
     used_names.insert(candidate.clone());
     candidate
+}
+
+fn build_projected_scalar_metadata_column(
+    name: &str,
+    features: &[FeatureRecord],
+    projection: &JsonValue,
+    decision: Option<&AttributeFieldDecision>,
+    buffer_builder: &mut BufferBuilder,
+    meshopt_compression: bool,
+) -> Result<StructuralMetadataColumn> {
+    let component = projection.get("componentType").and_then(JsonValue::as_str);
+    let missing = decision.is_some_and(AttributeFieldDecision::has_missing);
+    let marker = if decision.is_some_and(AttributeFieldDecision::missing_marker_safe) {
+        projection.get("noData").cloned().or_else(|| {
+            (projection.get("nullEncoding").and_then(JsonValue::as_str) == Some("empty-string"))
+                .then(|| JsonValue::String(String::new()))
+        })
+    } else {
+        None
+    };
+    match component {
+        Some("STRING") => {
+            let mut column = match build_string_metadata_column(
+                name,
+                features,
+                buffer_builder,
+                meshopt_compression,
+            )? {
+                Some(column) => column,
+                None if marker.is_some() => {
+                    let values_view = buffer_builder
+                        .push_byte_buffer_view(&[0], json::buffer::Target::ArrayBuffer);
+                    let offsets = vec![0_u32; features.len() + 1];
+                    let offsets_view = buffer_builder
+                        .push_metadata_scalar_buffer_view(&offsets, meshopt_compression)?;
+                    StructuralMetadataColumn {
+                        property: json_value!({ "type": "STRING" }),
+                        property_table_entry: json_value!({
+                            "values": values_view.value(),
+                            "stringOffsets": offsets_view.value(),
+                            "stringOffsetType": "UINT32"
+                        }),
+                    }
+                }
+                None => bail!("selected string metadata field {name:?} has no values"),
+            };
+            if let Some(marker) = marker {
+                column.property["noData"] = marker;
+            }
+            Ok(column)
+        }
+        Some("BOOLEAN") => {
+            if missing {
+                bail!("GLB boolean property {name:?} with missing values requires JSON fallback");
+            }
+            let values = features
+                .iter()
+                .map(|feature| match feature.attributes.get(name) {
+                    Some(
+                        MetadataValue::Bool(value) | MetadataValue::Json(JsonValue::Bool(value)),
+                    ) => u8::from(*value),
+                    _ => 0,
+                })
+                .collect::<Vec<_>>();
+            let packed = values
+                .chunks(8)
+                .map(|chunk| {
+                    chunk
+                        .iter()
+                        .enumerate()
+                        .fold(0_u8, |byte, (bit, value)| byte | (value << bit))
+                })
+                .collect::<Vec<_>>();
+            let view =
+                buffer_builder.push_byte_buffer_view(&packed, json::buffer::Target::ArrayBuffer);
+            Ok(StructuralMetadataColumn {
+                property: json_value!({"type":"BOOLEAN"}),
+                property_table_entry: json_value!({"values": view.value()}),
+            })
+        }
+        Some("INT8" | "INT16" | "INT32" | "INT64" | "UINT8" | "UINT16" | "UINT32" | "UINT64") => {
+            let mut column = build_projected_integer_column(
+                name,
+                features,
+                component.unwrap(),
+                marker.as_ref(),
+                buffer_builder,
+                meshopt_compression,
+            )?;
+            if let Some(encoding) = projection.get("encoding") {
+                column.property["extras"] = json_value!({"encoding": encoding});
+            }
+            Ok(column)
+        }
+        Some("FLOAT32" | "FLOAT64") => {
+            let mut column = build_projected_float_column(
+                name,
+                features,
+                component.unwrap(),
+                marker,
+                buffer_builder,
+                meshopt_compression,
+            )?;
+            if let Some(encoding) = projection.get("encoding") {
+                column.property["extras"] = json_value!({"encoding": encoding});
+            }
+            Ok(column)
+        }
+        other => bail!("unsupported GLB component type {other:?} for property {name:?}"),
+    }
+}
+
+fn build_projected_integer_column(
+    name: &str,
+    features: &[FeatureRecord],
+    component: &str,
+    marker: Option<&JsonValue>,
+    buffer_builder: &mut BufferBuilder,
+    meshopt_compression: bool,
+) -> Result<StructuralMetadataColumn> {
+    let values = features
+        .iter()
+        .map(|feature| feature.attributes.get(name).and_then(metadata_integer))
+        .collect::<Vec<_>>();
+    macro_rules! make_integer {
+        ($ty:ty, $component:literal) => {{
+            let sentinel = marker.and_then(|marker| {
+                marker.as_i64().map(i128::from).or_else(|| marker.as_u64().map(i128::from))
+            }).map(<$ty>::try_from).transpose().context("projected noData does not fit GLB integer storage")?;
+            let values = values.iter().map(|value| match value {
+                Some(value) => <$ty>::try_from(*value).context("attribute value does not fit projected GLB integer storage"),
+                None => sentinel.ok_or_else(|| anyhow::anyhow!("missing projected GLB integer value has no safe noData marker")),
+            }).collect::<Result<Vec<$ty>>>()?;
+            let view = buffer_builder.push_metadata_scalar_buffer_view(&values, meshopt_compression)?;
+            let mut property = json_value!({"type":"SCALAR", "componentType":$component});
+            if let Some(marker) = marker { property["noData"] = marker.clone(); }
+            StructuralMetadataColumn { property, property_table_entry: json_value!({"values":view.value()}) }
+        }};
+    }
+    match component {
+        "INT8" => Ok(make_integer!(i8, "INT8")),
+        "INT16" => Ok(make_integer!(i16, "INT16")),
+        "INT32" => Ok(make_integer!(i32, "INT32")),
+        "INT64" => Ok(make_integer!(i64, "INT64")),
+        "UINT8" => Ok(make_integer!(u8, "UINT8")),
+        "UINT16" => Ok(make_integer!(u16, "UINT16")),
+        "UINT32" => Ok(make_integer!(u32, "UINT32")),
+        "UINT64" => Ok(make_integer!(u64, "UINT64")),
+        _ => bail!("unsupported integer component {component}"),
+    }
+}
+
+fn build_projected_float_column(
+    name: &str,
+    features: &[FeatureRecord],
+    component: &str,
+    marker: Option<JsonValue>,
+    buffer_builder: &mut BufferBuilder,
+    meshopt_compression: bool,
+) -> Result<StructuralMetadataColumn> {
+    let values = features
+        .iter()
+        .map(|feature| feature.attributes.get(name).and_then(metadata_float))
+        .collect::<Vec<_>>();
+    match component {
+        "FLOAT32" => {
+            let sentinel = marker
+                .as_ref()
+                .and_then(JsonValue::as_f64)
+                .map(|value| f64_to_f32_checked(value, "noData marker", None))
+                .transpose()?;
+            let schema_marker = sentinel.map(|value| json_value!(f64::from(value)));
+            let values = values
+                .iter()
+                .map(|value| {
+                    value
+                        .map(|value| f64_to_f32_checked(value, "attribute", None))
+                        .transpose()?
+                        .or(sentinel)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("missing projected FLOAT32 has no safe noData marker")
+                        })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let view =
+                buffer_builder.push_metadata_scalar_buffer_view(&values, meshopt_compression)?;
+            let mut property = json_value!({"type":"SCALAR", "componentType":"FLOAT32"});
+            if let Some(marker) = schema_marker {
+                property["noData"] = marker;
+            }
+            Ok(StructuralMetadataColumn {
+                property,
+                property_table_entry: json_value!({"values":view.value()}),
+            })
+        }
+        "FLOAT64" => {
+            let sentinel = marker.as_ref().and_then(JsonValue::as_f64);
+            let values = values
+                .iter()
+                .map(|value| {
+                    value.or(sentinel).ok_or_else(|| {
+                        anyhow::anyhow!("missing projected FLOAT64 has no safe noData marker")
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let view =
+                buffer_builder.push_metadata_scalar_buffer_view(&values, meshopt_compression)?;
+            let mut property = json_value!({"type":"SCALAR", "componentType":"FLOAT64"});
+            if let Some(marker) = marker {
+                property["noData"] = marker;
+            }
+            Ok(StructuralMetadataColumn {
+                property,
+                property_table_entry: json_value!({"values":view.value()}),
+            })
+        }
+        _ => bail!("unsupported float component {component}"),
+    }
+}
+
+fn build_array_metadata_column(
+    name: &str,
+    features: &[FeatureRecord],
+    projection: &JsonValue,
+    decision: Option<&AttributeFieldDecision>,
+    buffer_builder: &mut BufferBuilder,
+    meshopt_compression: bool,
+) -> Result<StructuralMetadataColumn> {
+    if decision.is_some_and(|decision| decision.has_missing() || decision.json_fallback()) {
+        return build_json_metadata_column(name, features, buffer_builder, meshopt_compression);
+    }
+    let component = projection
+        .get("componentType")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| anyhow::anyhow!("array property {name:?} has no componentType"))?;
+    if component == "BOOLEAN" {
+        let mut flattened = Vec::<bool>::new();
+        let mut offsets = vec![0_u32];
+        for feature in features {
+            let Some(values) = feature.attributes.get(name).and_then(metadata_json_array) else {
+                return build_json_metadata_column(
+                    name,
+                    features,
+                    buffer_builder,
+                    meshopt_compression,
+                );
+            };
+            for value in values {
+                let Some(value) = value.as_bool() else {
+                    return build_json_metadata_column(
+                        name,
+                        features,
+                        buffer_builder,
+                        meshopt_compression,
+                    );
+                };
+                flattened.push(value);
+            }
+            offsets.push(u32::try_from(flattened.len()).context("array offsets exceed u32")?);
+        }
+        let packed = flattened
+            .chunks(8)
+            .map(|chunk| {
+                chunk
+                    .iter()
+                    .enumerate()
+                    .fold(0_u8, |byte, (bit, value)| byte | (u8::from(*value) << bit))
+            })
+            .collect::<Vec<_>>();
+        let values_view =
+            buffer_builder.push_byte_buffer_view(&packed, json::buffer::Target::ArrayBuffer);
+        let offsets_view =
+            buffer_builder.push_metadata_scalar_buffer_view(&offsets, meshopt_compression)?;
+        return Ok(StructuralMetadataColumn {
+            property: json_value!({"type":"BOOLEAN", "array":true}),
+            property_table_entry: json_value!({"values":values_view.value(), "arrayOffsets":offsets_view.value(), "arrayOffsetType":"UINT32"}),
+        });
+    }
+    if component == "STRING" {
+        let mut bytes = Vec::new();
+        let mut string_offsets = vec![0_u32];
+        let mut array_offsets = vec![0_u32];
+        for feature in features {
+            let Some(values) = feature.attributes.get(name).and_then(metadata_json_array) else {
+                return build_json_metadata_column(
+                    name,
+                    features,
+                    buffer_builder,
+                    meshopt_compression,
+                );
+            };
+            let Some(values) = values
+                .iter()
+                .map(JsonValue::as_str)
+                .collect::<Option<Vec<_>>>()
+            else {
+                return build_json_metadata_column(
+                    name,
+                    features,
+                    buffer_builder,
+                    meshopt_compression,
+                );
+            };
+            for text in values {
+                bytes.extend_from_slice(text.as_bytes());
+                string_offsets
+                    .push(u32::try_from(bytes.len()).context("string array offsets exceed u32")?);
+            }
+            array_offsets
+                .push(u32::try_from(string_offsets.len() - 1).context("array offsets exceed u32")?);
+        }
+        let values_view =
+            buffer_builder.push_byte_buffer_view(&bytes, json::buffer::Target::ArrayBuffer);
+        let strings_view = buffer_builder
+            .push_metadata_scalar_buffer_view(&string_offsets, meshopt_compression)?;
+        let arrays_view =
+            buffer_builder.push_metadata_scalar_buffer_view(&array_offsets, meshopt_compression)?;
+        return Ok(StructuralMetadataColumn {
+            property: json_value!({"type":"STRING", "array":true}),
+            property_table_entry: json_value!({"values":values_view.value(), "stringOffsets":strings_view.value(), "stringOffsetType":"UINT32", "arrayOffsets":arrays_view.value(), "arrayOffsetType":"UINT32"}),
+        });
+    }
+    let mut flattened = Vec::<JsonValue>::new();
+    let mut offsets = vec![0_u32];
+    let boolean_integer =
+        projection.get("encoding").and_then(JsonValue::as_str) == Some("boolean-integer");
+    for feature in features {
+        let Some(values) = feature.attributes.get(name).and_then(metadata_json_array) else {
+            return build_json_metadata_column(name, features, buffer_builder, meshopt_compression);
+        };
+        if values.iter().any(JsonValue::is_null) {
+            return build_json_metadata_column(name, features, buffer_builder, meshopt_compression);
+        }
+        if boolean_integer {
+            let Some(values) = values
+                .iter()
+                .map(|value| {
+                    value
+                        .as_bool()
+                        .map(|value| JsonValue::from(i64::from(value)))
+                        .or_else(|| value.as_i64().map(JsonValue::from))
+                        .or_else(|| value.as_u64().map(JsonValue::from))
+                })
+                .collect::<Option<Vec<_>>>()
+            else {
+                return build_json_metadata_column(
+                    name,
+                    features,
+                    buffer_builder,
+                    meshopt_compression,
+                );
+            };
+            flattened.extend(values);
+        } else {
+            flattened.extend(values.iter().cloned());
+        }
+        offsets.push(u32::try_from(flattened.len()).context("array offsets exceed u32")?);
+    }
+    macro_rules! array_values {
+        ($ty:ty) => {{
+            let values = flattened
+                .iter()
+                .map(|value| {
+                    if let Some(value) = value.as_i64() {
+                        <$ty>::try_from(value).ok()
+                    } else if let Some(value) = value.as_u64() {
+                        <$ty>::try_from(value).ok()
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Option<Vec<$ty>>>();
+            let Some(values) = values else {
+                return build_json_metadata_column(
+                    name,
+                    features,
+                    buffer_builder,
+                    meshopt_compression,
+                );
+            };
+            buffer_builder.push_metadata_scalar_buffer_view(&values, meshopt_compression)?
+        }};
+    }
+    let view = match component {
+        "INT8" => array_values!(i8),
+        "INT16" => array_values!(i16),
+        "INT32" => array_values!(i32),
+        "INT64" => array_values!(i64),
+        "UINT8" => array_values!(u8),
+        "UINT16" => array_values!(u16),
+        "UINT32" => array_values!(u32),
+        "UINT64" => array_values!(u64),
+        "FLOAT32" => {
+            let values = flattened
+                .iter()
+                .map(|value| {
+                    let value = value.as_f64()?;
+                    f64_to_f32_checked(value, "array value", None).ok()
+                })
+                .collect::<Option<Vec<f32>>>();
+            let Some(values) = values else {
+                return build_json_metadata_column(
+                    name,
+                    features,
+                    buffer_builder,
+                    meshopt_compression,
+                );
+            };
+            buffer_builder.push_metadata_scalar_buffer_view(&values, meshopt_compression)?
+        }
+        "FLOAT64" => {
+            let values = flattened
+                .iter()
+                .map(JsonValue::as_f64)
+                .collect::<Option<Vec<f64>>>();
+            let Some(values) = values else {
+                return build_json_metadata_column(
+                    name,
+                    features,
+                    buffer_builder,
+                    meshopt_compression,
+                );
+            };
+            buffer_builder.push_metadata_scalar_buffer_view(&values, meshopt_compression)?
+        }
+        "BOOLEAN" => {
+            return build_json_metadata_column(name, features, buffer_builder, meshopt_compression)
+        }
+        _ => bail!("unsupported array component type {component:?}"),
+    };
+    let offsets_view =
+        buffer_builder.push_metadata_scalar_buffer_view(&offsets, meshopt_compression)?;
+    let mut property = json_value!({"type":"SCALAR", "componentType":component, "array":true});
+    if let Some(encoding) = projection.get("encoding") {
+        property["extras"] = json_value!({"encoding": encoding});
+    }
+    Ok(StructuralMetadataColumn {
+        property,
+        property_table_entry: json_value!({"values":view.value(), "arrayOffsets":offsets_view.value(), "arrayOffsetType":"UINT32"}),
+    })
+}
+
+fn metadata_json_array(value: &MetadataValue) -> Option<&[JsonValue]> {
+    match value {
+        MetadataValue::Json(JsonValue::Array(values)) => Some(values),
+        _ => None,
+    }
+}
+
+fn metadata_integer(value: &MetadataValue) -> Option<i128> {
+    match value {
+        MetadataValue::Bool(value) => Some(i128::from(*value)),
+        MetadataValue::Int(value) => Some(i128::from(*value)),
+        MetadataValue::Float(value) => num_traits::ToPrimitive::to_i128(value),
+        MetadataValue::Json(value) => value
+            .as_i64()
+            .map(i128::from)
+            .or_else(|| value.as_u64().map(i128::from)),
+        MetadataValue::String(_) => None,
+    }
+}
+
+fn metadata_float(value: &MetadataValue) -> Option<f64> {
+    match value {
+        MetadataValue::Bool(value) => Some(f64::from(u8::from(*value))),
+        MetadataValue::Int(value) => Some(f64::from(*value)),
+        MetadataValue::Float(value) => Some(*value),
+        MetadataValue::Json(value) => value.as_f64(),
+        MetadataValue::String(_) => None,
+    }
 }
 
 fn build_bool_metadata_column(
@@ -2193,13 +3089,13 @@ fn build_float_metadata_column(
     let values = features
         .iter()
         .map(|feature| match feature.attributes.get(name) {
-            Some(MetadataValue::Bool(value)) => f32::from(u8::from(*value)),
+            Some(MetadataValue::Bool(value)) => Ok(f32::from(u8::from(*value))),
             #[allow(clippy::cast_precision_loss)]
-            Some(MetadataValue::Int(value)) => *value as f32,
-            Some(MetadataValue::Float(value)) => *value,
-            _ => f32::MAX,
+            Some(MetadataValue::Int(value)) => Ok(*value as f32),
+            Some(MetadataValue::Float(value)) => f64_to_f32_checked(*value, "metadata value", None),
+            _ => Ok(f32::MAX),
         })
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>>>()?;
     let view = buffer_builder.push_metadata_scalar_buffer_view(&values, meshopt_compression)?;
     Ok(StructuralMetadataColumn {
         property: json_value!({
@@ -2249,26 +3145,153 @@ fn build_string_metadata_column(
     }))
 }
 
+fn build_json_metadata_column(
+    name: &str,
+    features: &[FeatureRecord],
+    buffer_builder: &mut BufferBuilder,
+    meshopt_compression: bool,
+) -> Result<StructuralMetadataColumn> {
+    let mut values = Vec::<u8>::new();
+    let mut offsets = Vec::<u32>::with_capacity(features.len() + 1);
+    offsets.push(0);
+    for feature in features {
+        let encoded = match feature.attributes.get(name) {
+            Some(MetadataValue::Json(value)) => serde_json::to_vec(value)?,
+            Some(value) => serde_json::to_vec(&metadata_value_to_json(value))?,
+            None => b"null".to_vec(),
+        };
+        values.extend_from_slice(&encoded);
+        offsets.push(
+            u32::try_from(values.len())
+                .context("JSON metadata string column exceeds u32 offsets")?,
+        );
+    }
+    let values_view =
+        buffer_builder.push_byte_buffer_view(&values, json::buffer::Target::ArrayBuffer);
+    let offsets_view =
+        buffer_builder.push_metadata_scalar_buffer_view(&offsets, meshopt_compression)?;
+    Ok(StructuralMetadataColumn {
+        property: json_value!({
+            "type": "STRING",
+            "noData": "null",
+            "extras": { "encoding": "json" }
+        }),
+        property_table_entry: json_value!({
+            "values": values_view.value(),
+            "stringOffsets": offsets_view.value(),
+            "stringOffsetType": "UINT32",
+        }),
+    })
+}
+
+fn metadata_value_to_json(value: &MetadataValue) -> JsonValue {
+    match value {
+        MetadataValue::Bool(value) => JsonValue::Bool(*value),
+        MetadataValue::Int(value) => JsonValue::from(*value),
+        MetadataValue::Float(value) => {
+            serde_json::Number::from_f64(*value).map_or(JsonValue::Null, JsonValue::Number)
+        }
+        MetadataValue::String(value) => JsonValue::String(value.clone()),
+        MetadataValue::Json(value) => value.clone(),
+    }
+}
+
+fn metadata_value_from_json(value: JsonValue) -> Option<MetadataValue> {
+    Some(match value {
+        JsonValue::Null => MetadataValue::Json(JsonValue::Null),
+        JsonValue::Bool(value) => MetadataValue::Bool(value),
+        JsonValue::Number(number) => {
+            if let Some(value) = number.as_i64() {
+                i32::try_from(value).map_or_else(
+                    |_| MetadataValue::Json(JsonValue::Number(number)),
+                    MetadataValue::Int,
+                )
+            } else if let Some(value) = number.as_u64() {
+                i32::try_from(value).map_or_else(
+                    |_| MetadataValue::Json(JsonValue::Number(number)),
+                    MetadataValue::Int,
+                )
+            } else {
+                MetadataValue::Float(number.as_f64()?)
+            }
+        }
+        JsonValue::String(value) => MetadataValue::String(value),
+        value @ (JsonValue::Array(_) | JsonValue::Object(_)) => MetadataValue::Json(value),
+    })
+}
+
 impl StructuralMetadataExtension {
     fn from_features(
         features: &[FeatureRecord],
+        surface_features: &[FeatureRecord],
         buffer_builder: &mut BufferBuilder,
         class_name: &str,
         meshopt_compression: bool,
+        attribute_options: AttributeProjectionOptions<'_>,
     ) -> Result<Option<Self>> {
-        if features.is_empty() {
+        let AttributeProjectionOptions {
+            specification,
+            decisions,
+            tileset_lod,
+        } = attribute_options;
+        let columns = if features.is_empty() {
+            BTreeMap::new()
+        } else {
+            build_structural_metadata_columns(
+                features,
+                buffer_builder,
+                meshopt_compression,
+                specification,
+                decisions,
+                tileset_lod,
+            )?
+        };
+        let surface_columns = if surface_features.is_empty() || specification.is_none() {
+            None
+        } else {
+            let columns = build_structural_metadata_columns(
+                surface_features,
+                buffer_builder,
+                meshopt_compression,
+                specification,
+                decisions,
+                tileset_lod,
+            )?;
+            (!columns.is_empty()).then_some(columns)
+        };
+        if columns.is_empty() && surface_columns.is_none() {
             return Ok(None);
         }
 
-        let columns =
-            build_structural_metadata_columns(features, buffer_builder, meshopt_compression)?;
-        if columns.is_empty() {
-            return Ok(None);
+        let schema_columns = if columns.is_empty() {
+            surface_columns
+                .as_ref()
+                .expect("surface metadata columns exist")
+        } else {
+            &columns
+        };
+        if let Some(surface_columns) = &surface_columns {
+            ensure!(
+                surface_columns.len() == schema_columns.len(),
+                "CityObject and semantic surface metadata schemas differ"
+            );
+            for (name, column) in schema_columns {
+                ensure!(
+                    surface_columns
+                        .get(name)
+                        .is_some_and(|surface_column| surface_column.property == column.property),
+                    "CityObject and semantic surface metadata schemas differ for {name:?}"
+                );
+            }
         }
 
         Ok(Some(Self {
             class_name: class_name.to_string(),
             columns,
+            surface_feature_count: surface_columns
+                .as_ref()
+                .map_or(0, |_| surface_features.len()),
+            surface_columns,
             feature_count: features.len(),
         }))
     }
@@ -2280,6 +3303,7 @@ impl BufferBuilder {
         positions: &[QuantizedPosition],
         normals: &[QuantizedNormal],
         feature_ids: &[u32],
+        surface_feature_ids: Option<(&[u32], u32)>,
         bounds: &QuantizedBounds,
         meshopt_compression: bool,
     ) -> Result<VertexAccessors> {
@@ -2364,11 +3388,27 @@ impl BufferBuilder {
         });
 
         let feature_ids = Some(self.push_feature_ids(feature_ids, meshopt_compression)?);
+        let surface_feature_ids = surface_feature_ids
+            .map(|(surface_feature_ids, null_id)| {
+                let surface_feature_ids = surface_feature_ids
+                    .iter()
+                    .map(|feature_id| {
+                        if *feature_id == u32::MAX {
+                            null_id
+                        } else {
+                            *feature_id
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                self.push_feature_ids(&surface_feature_ids, meshopt_compression)
+            })
+            .transpose()?;
 
         Ok(VertexAccessors {
             positions,
             normals,
             feature_ids,
+            surface_feature_ids,
         })
     }
 
@@ -2378,6 +3418,7 @@ impl BufferBuilder {
         bounds: &Bounds,
         meshopt_compression: bool,
         include_feature_ids: bool,
+        null_surface_feature_id: Option<u32>,
     ) -> Result<VertexAccessors> {
         let positions: Vec<FloatPosition> = vertices
             .iter()
@@ -2484,11 +3525,27 @@ impl BufferBuilder {
         } else {
             None
         };
+        let surface_feature_ids = null_surface_feature_id
+            .map(|null_id| {
+                let surface_feature_ids = vertices
+                    .iter()
+                    .map(|vertex| {
+                        if vertex.surface_feature_id == u32::MAX {
+                            null_id
+                        } else {
+                            vertex.surface_feature_id
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                self.push_feature_ids(&surface_feature_ids, meshopt_compression)
+            })
+            .transpose()?;
 
         Ok(VertexAccessors {
             positions,
             normals,
             feature_ids,
+            surface_feature_ids,
         })
     }
 
@@ -2792,10 +3849,40 @@ impl EncodedGlb {
 
 fn structural_metadata_json(structural_metadata: &StructuralMetadataExtension) -> JsonValue {
     let mut class_properties = JsonMap::new();
-    let mut property_table_properties = JsonMap::new();
     for (name, column) in &structural_metadata.columns {
         class_properties.insert(name.clone(), column.property.clone());
-        property_table_properties.insert(name.clone(), column.property_table_entry.clone());
+    }
+    if class_properties.is_empty() {
+        if let Some(columns) = &structural_metadata.surface_columns {
+            for (name, column) in columns {
+                class_properties.insert(name.clone(), column.property.clone());
+            }
+        }
+    }
+
+    let mut property_tables = Vec::new();
+    if !structural_metadata.columns.is_empty() {
+        let properties = structural_metadata
+            .columns
+            .iter()
+            .map(|(name, column)| (name.clone(), column.property_table_entry.clone()))
+            .collect::<JsonMap<_, _>>();
+        property_tables.push(json_value!({
+            "class": structural_metadata.class_name,
+            "count": structural_metadata.feature_count,
+            "properties": JsonValue::Object(properties)
+        }));
+    }
+    if let Some(columns) = &structural_metadata.surface_columns {
+        let properties = columns
+            .iter()
+            .map(|(name, column)| (name.clone(), column.property_table_entry.clone()))
+            .collect::<JsonMap<_, _>>();
+        property_tables.push(json_value!({
+            "class": structural_metadata.class_name,
+            "count": structural_metadata.surface_feature_count,
+            "properties": JsonValue::Object(properties)
+        }));
     }
 
     json_value!({
@@ -2808,11 +3895,7 @@ fn structural_metadata_json(structural_metadata: &StructuralMetadataExtension) -
                 }
             }
         },
-        "propertyTables": [{
-            "class": structural_metadata.class_name,
-            "count": structural_metadata.feature_count,
-            "properties": JsonValue::Object(property_table_properties),
-        }]
+        "propertyTables": property_tables
     })
 }
 
@@ -2866,25 +3949,47 @@ fn meshopt_buffer_view_extension(
 
 fn mesh_feature_extensions(
     feature_count: usize,
-    has_structural_metadata: bool,
+    surface_feature_count: usize,
+    structural_metadata: Option<&StructuralMetadataExtension>,
 ) -> json::extensions::mesh::Primitive {
-    let mut feature_id = json_value!({
+    let mut feature_ids = Vec::with_capacity(2);
+    let has_object_table = structural_metadata.is_some_and(|metadata| !metadata.columns.is_empty());
+    let has_surface_table =
+        structural_metadata.is_some_and(|metadata| metadata.surface_columns.is_some());
+
+    let mut city_object_feature = json_value!({
         "featureCount": feature_count,
         "attribute": 0,
     });
-    if has_structural_metadata {
-        feature_id
+    if has_object_table {
+        city_object_feature
             .as_object_mut()
             .expect("feature ID JSON should be an object")
             .insert("propertyTable".to_string(), json_value!(0));
+    }
+    feature_ids.push(city_object_feature);
+
+    if has_surface_table {
+        let metadata = structural_metadata.expect("surface metadata requires structural metadata");
+        let mut surface_feature = json_value!({
+            "featureCount": surface_feature_count,
+            "attribute": 1,
+            "nullFeatureId": metadata.surface_feature_count,
+        });
+        surface_feature
+            .as_object_mut()
+            .expect("surface feature ID JSON should be an object")
+            .insert(
+                "propertyTable".to_string(),
+                json_value!(i32::from(has_object_table)),
+            );
+        feature_ids.push(surface_feature);
     }
 
     let mut others = JsonMap::new();
     others.insert(
         MESH_FEATURES_EXTENSION.to_string(),
-        json_value!({
-            "featureIds": [feature_id]
-        }),
+        json_value!({"featureIds": feature_ids}),
     );
     json::extensions::mesh::Primitive { others }
 }

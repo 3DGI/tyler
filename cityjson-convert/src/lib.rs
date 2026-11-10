@@ -1,3 +1,5 @@
+pub mod attributes;
+mod attributes_validation;
 pub mod gltf_writer;
 pub mod gpkg_writer;
 pub mod obj_writer;
@@ -32,11 +34,17 @@ use std::fs;
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::Result;
 use cityjson_lib::CityModel;
 
-pub type JsonExportOptions = cityjson_lib::json::WriteOptions;
+#[derive(Clone, Debug, Default)]
+pub struct JsonExportOptions {
+    pub writer: cityjson_lib::json::WriteOptions,
+    pub attribute_specification: Option<Arc<attributes::AttributeSpecification>>,
+    pub attribute_decisions: Option<Arc<attributes::AttributeDecisions>>,
+}
 
 /// Builds a filename with an optional label before its complete extension.
 /// `extension` excludes the leading dot, for example `city.json`.
@@ -48,15 +56,19 @@ pub fn output_filename(stem: &str, extension: &str, suffix: Option<&str>) -> Str
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct CityJsonSeqExportOptions {
     pub scale: [f64; 3],
+    pub attribute_specification: Option<Arc<attributes::AttributeSpecification>>,
+    pub attribute_decisions: Option<Arc<attributes::AttributeDecisions>>,
 }
 
 impl Default for CityJsonSeqExportOptions {
     fn default() -> Self {
         Self {
             scale: [0.001, 0.001, 0.001],
+            attribute_specification: None,
+            attribute_decisions: None,
         }
     }
 }
@@ -99,6 +111,9 @@ pub struct ExportOptions {
     pub smooth_normals: bool,
     pub quantize_geometry: bool,
     pub meshopt_compression: bool,
+    pub attribute_specification: Option<Arc<attributes::AttributeSpecification>>,
+    pub attribute_decisions: Option<Arc<attributes::AttributeDecisions>>,
+    pub attribute_tileset: Option<String>,
 }
 
 impl Default for ExportOptions {
@@ -113,6 +128,9 @@ impl Default for ExportOptions {
             smooth_normals: false,
             quantize_geometry: true,
             meshopt_compression: true,
+            attribute_specification: None,
+            attribute_decisions: None,
+            attribute_tileset: None,
         }
     }
 }
@@ -132,12 +150,43 @@ pub fn convert_to_glb<P: AsRef<Path>>(
     model: &CityModel,
     output: P,
     options: &ExportOptions,
-) -> Result<()> {
+) -> Result<attributes::AttributeDecisions> {
+    let mut resolved_options = options.clone();
+    if let Some(specification) = &resolved_options.attribute_specification {
+        let lod = resolved_options
+            .attribute_tileset
+            .as_deref()
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Tiles specification requires an explicit --attribute-tileset selector"
+                )
+            })?;
+        resolved_options.metadata_class_name = specification.tiles_class(lod)?.to_string();
+        gltf_writer::validate_metadata_property_names(specification, lod)?;
+        if resolved_options.attribute_decisions.is_none() {
+            let mut decisions = attributes::AttributeDecisions::default();
+            decisions.observe(
+                specification,
+                model,
+                attributes::AttributeFormat::Tiles,
+                Some(lod),
+            )?;
+            decisions.finalize(specification, attributes::AttributeFormat::Tiles, Some(lod))?;
+            resolved_options.attribute_decisions = Some(Arc::new(decisions));
+        }
+    } else if resolved_options.attribute_tileset.is_some() {
+        anyhow::bail!("Tiles selector requires an attribute specification");
+    }
     let output = output.as_ref();
     if let Some(parent) = output.parent() {
         fs::create_dir_all(parent)?;
     }
-    gltf_writer::write_city_model_glb(model, output, options)
+    gltf_writer::write_city_model_glb(model, output, &resolved_options)?;
+    Ok(resolved_options
+        .attribute_decisions
+        .as_deref()
+        .cloned()
+        .unwrap_or_default())
 }
 
 /// Converts a `CityJSON` model to a Wavefront OBJ file.
@@ -165,17 +214,37 @@ pub fn convert_to_obj<P: AsRef<Path>>(
 /// Returns an error when the output directory cannot be created or `CityJSON`
 /// writing fails.
 pub fn convert_to_cityjson<P: AsRef<Path>>(
-    model: &CityModel,
+    model: &mut CityModel,
     output: P,
     options: &JsonExportOptions,
-) -> Result<()> {
+) -> Result<attributes::AttributeDecisions> {
+    let mut resolved_decisions = options.attribute_decisions.as_deref().cloned();
+    if let Some(specification) = &options.attribute_specification {
+        if resolved_decisions.is_none() {
+            let mut decisions = attributes::AttributeDecisions::default();
+            decisions.observe(
+                specification,
+                model,
+                attributes::AttributeFormat::CityJson,
+                None,
+            )?;
+            decisions.finalize(specification, attributes::AttributeFormat::CityJson, None)?;
+            resolved_decisions = Some(decisions);
+        }
+        specification.prepare_cityobjects(
+            model,
+            attributes::AttributeFormat::CityJson,
+            None,
+            resolved_decisions.as_ref(),
+        )?;
+    }
     let output = output.as_ref();
     if let Some(parent) = output.parent() {
         fs::create_dir_all(parent)?;
     }
     let mut file = File::create(output)?;
     let mut buffer = Vec::new();
-    cityjson_lib::json::to_writer_with_options(&mut buffer, model, *options)?;
+    cityjson_lib::json::to_writer_with_options(&mut buffer, model, options.writer)?;
     let mut root: serde_json::Value = serde_json::from_slice(&buffer)?;
     if root.get("type").and_then(serde_json::Value::as_str) == Some("CityJSONFeature") {
         if let Some(root) = root.as_object_mut() {
@@ -190,13 +259,13 @@ pub fn convert_to_cityjson<P: AsRef<Path>>(
             root.remove("id");
         }
     }
-    if options.pretty {
+    if options.writer.pretty {
         serde_json::to_writer_pretty(&mut file, &root)?;
     } else {
         serde_json::to_writer(&mut file, &root)?;
     }
     file.write_all(b"\n")?;
-    Ok(())
+    Ok(resolved_decisions.unwrap_or_default())
 }
 
 /// Converts feature models to a `CityJSONSeq` file.
@@ -207,16 +276,18 @@ pub fn convert_to_cityjson<P: AsRef<Path>>(
 /// writing fails.
 pub fn convert_to_cityjsonseq<P: AsRef<Path>>(
     base_root: &CityModel,
-    feature_models: &[CityModel],
+    feature_models: &mut [CityModel],
     output: P,
     options: &CityJsonSeqExportOptions,
-) -> Result<()> {
+) -> Result<attributes::AttributeDecisions> {
+    let decisions = prepare_cityjsonseq_models(feature_models, options)?;
     let output = output.as_ref();
     if let Some(parent) = output.parent() {
         fs::create_dir_all(parent)?;
     }
     let mut file = File::create(output)?;
-    write_cityjsonseq(&mut file, base_root, feature_models, options)
+    write_cityjsonseq_prepared(&mut file, base_root, feature_models, options)?;
+    Ok(decisions.unwrap_or_default())
 }
 
 /// Writes feature models to a `CityJSONSeq` writer.
@@ -225,6 +296,51 @@ pub fn convert_to_cityjsonseq<P: AsRef<Path>>(
 ///
 /// Returns an error when `CityJSONSeq` writing fails.
 pub fn write_cityjsonseq<W: Write>(
+    writer: &mut W,
+    base_root: &CityModel,
+    feature_models: &mut [CityModel],
+    options: &CityJsonSeqExportOptions,
+) -> Result<attributes::AttributeDecisions> {
+    let decisions = prepare_cityjsonseq_models(feature_models, options)?;
+    write_cityjsonseq_prepared(writer, base_root, feature_models, options)?;
+    Ok(decisions.unwrap_or_default())
+}
+
+fn prepare_cityjsonseq_models(
+    feature_models: &mut [CityModel],
+    options: &CityJsonSeqExportOptions,
+) -> Result<Option<attributes::AttributeDecisions>> {
+    if let Some(specification) = &options.attribute_specification {
+        let decisions = if let Some(decisions) = options.attribute_decisions.as_deref() {
+            decisions.clone()
+        } else {
+            let mut decisions = attributes::AttributeDecisions::default();
+            for model in feature_models.iter() {
+                decisions.observe(
+                    specification,
+                    model,
+                    attributes::AttributeFormat::CityJson,
+                    None,
+                )?;
+            }
+            decisions.finalize(specification, attributes::AttributeFormat::CityJson, None)?;
+            decisions
+        };
+        for model in feature_models.iter_mut() {
+            specification.prepare_cityobjects(
+                model,
+                attributes::AttributeFormat::CityJson,
+                None,
+                Some(&decisions),
+            )?;
+        }
+        Ok(Some(decisions))
+    } else {
+        Ok(None)
+    }
+}
+
+fn write_cityjsonseq_prepared<W: Write>(
     writer: &mut W,
     base_root: &CityModel,
     feature_models: &[CityModel],

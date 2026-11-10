@@ -2,8 +2,9 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use cityjson_lib::cityjson_types::v2_0::boundary::Boundary;
 use cityjson_lib::cityjson_types::v2_0::{GeometryType, VertexIndex};
 use cityjson_lib::CityModel;
@@ -36,6 +37,47 @@ pub struct GpkgExportOptions {
     pub include_hierarchy: bool,
     pub include_metadata: bool,
     pub split_lod: bool,
+    /// Optional projection entries matched against generated table locations.
+    pub attribute_projection: Option<GpkgAttributeProjection>,
+    /// Validated semantic and `GeoPackage` projection documents.
+    pub attribute_specification: Option<Arc<crate::attributes::AttributeSpecification>>,
+    /// Dataset-wide field decisions collected before tile export.
+    pub attribute_decisions: Option<Arc<crate::attributes::AttributeDecisions>>,
+}
+
+/// `GeoPackage` attribute projection entries resolved from a validated manifest.
+#[derive(Clone, Debug, Default)]
+pub struct GpkgAttributeProjection {
+    /// Projection containers. Only entries matching a generated table are used.
+    pub containers: Vec<GpkgContainerProjection>,
+}
+
+/// One projection entry for a generated `GeoPackage` table.
+#[derive(Clone, Debug)]
+pub struct GpkgContainerProjection {
+    /// Projection container kind (`layer` or `semantics`).
+    pub kind: String,
+    /// Container table name.
+    pub table_name: String,
+    /// Selected `CityObject` type, when specified.
+    pub city_object_type: Option<String>,
+    /// Selected geometry family, when specified.
+    pub geometry_family: Option<String>,
+    /// Selected `LoD`, when specified.
+    pub lod: Option<String>,
+    /// Projected columns keyed by actual input attribute name.
+    pub attributes: BTreeMap<String, GpkgProjectedAttribute>,
+}
+
+/// Physical storage mapping for one `GeoPackage` `CityObject` attribute.
+#[derive(Clone, Debug)]
+pub struct GpkgProjectedAttribute {
+    /// Physical `GeoPackage` column name.
+    pub column: String,
+    /// Supported `SQLite` storage declaration (`INTEGER`, `REAL`, or `TEXT`).
+    pub storage: String,
+    /// Whether the projection requests JSON text encoding.
+    pub json_encoding: bool,
 }
 
 #[derive(Debug)]
@@ -57,16 +99,280 @@ pub fn convert_to_gpkg<P: AsRef<Path>>(
     model: &CityModel,
     output: P,
     options: &GpkgExportOptions,
-) -> Result<()> {
+) -> Result<crate::attributes::AttributeDecisions> {
     let output = output.as_ref();
+    let attributes = resolve_gpkg_attributes(model, options)?;
+    let attribute_decisions = &attributes.decisions;
     let resolved_srs = resolve_srs(model)?;
+    let cityobjects = tabulate_cityobjects(model)?;
+    let cityobject_rows = cityobjects.rows().collect::<Vec<_>>();
+    let cityobject_type_schemas = cityobject_type_schemas(model, &cityobject_rows)?;
+    validate_projected_layer_schemas(options, &attributes, &cityobject_type_schemas)?;
+    let auxiliary = prepare_auxiliary_tables(model, options)?;
+    write_gpkg_file(GpkgOutputInput {
+        model,
+        output,
+        options,
+        attributes: &attributes,
+        resolved_srs: &resolved_srs,
+        cityobject_rows: &cityobject_rows,
+        cityobject_type_schemas: &cityobject_type_schemas,
+        auxiliary,
+    })?;
+    Ok(attribute_decisions.as_ref().clone())
+}
+
+struct GpkgOutputInput<'a, 'rows, 'model> {
+    model: &'model CityModel,
+    output: &'a Path,
+    options: &'a GpkgExportOptions,
+    attributes: &'a ResolvedGpkgAttributes,
+    resolved_srs: &'a ResolvedSrs,
+    cityobject_rows: &'rows [CityObjectRow<'rows, 'model>],
+    cityobject_type_schemas: &'a BTreeMap<String, TableSchema<'model>>,
+    auxiliary: AuxiliaryTables<'model>,
+}
+
+fn write_gpkg_file(input: GpkgOutputInput<'_, '_, '_>) -> Result<()> {
+    let GpkgOutputInput {
+        model,
+        output,
+        options,
+        attributes,
+        resolved_srs,
+        cityobject_rows,
+        cityobject_type_schemas,
+        auxiliary,
+    } = input;
+    let attribute_decisions = &attributes.decisions;
+    let attribute_projection = &attributes.projection;
     if let Some(parent) = output.parent() {
         fs::create_dir_all(parent)?;
     }
 
-    let cityobjects = tabulate_cityobjects(model)?;
-    let cityobject_rows = cityobjects.rows().collect::<Vec<_>>();
-    let cityobject_type_schemas = cityobject_type_schemas(model, &cityobject_rows)?;
+    if output.exists() {
+        fs::remove_file(output)
+            .with_context(|| format!("remove existing output {}", output.display()))?;
+    }
+
+    let mut conn = Connection::open(output)
+        .with_context(|| format!("open GeoPackage {}", output.display()))?;
+    conn.execute_batch(&format!(
+        "PRAGMA application_id = {GPKG_APPLICATION_ID};\nPRAGMA user_version = {GPKG_USER_VERSION};\nPRAGMA foreign_keys = ON;\nPRAGMA journal_mode = OFF;\nPRAGMA synchronous = OFF;"
+    ))?;
+    let tx = conn.transaction()?;
+    let last_change: String = tx.query_row(SQLITE_LAST_CHANGE_SQL, [], |row| row.get(0))?;
+
+    create_core_tables(&tx)?;
+    insert_standard_spatial_ref_systems(&tx, resolved_srs)?;
+
+    let mut used_table_names = HashSet::new();
+    let mut feature_layer_names = BTreeMap::new();
+    let mut feature_layers: BTreeMap<String, FeatureLayerState<'_>> = BTreeMap::new();
+
+    export_feature_layers(
+        &FeatureLayerExport {
+            tx: &tx,
+            model,
+            cityobject_rows,
+            cityobject_type_schemas,
+            srs_id: resolved_srs.srs_id,
+            last_change: &last_change,
+            split_lod: options.split_lod,
+            attribute_projection: attribute_projection.clone(),
+            attribute_specification: options.attribute_specification.clone(),
+            attribute_decisions: Some(attribute_decisions.clone()),
+        },
+        &mut used_table_names,
+        &mut feature_layer_names,
+        &mut feature_layers,
+    )?;
+
+    let metadata_table = write_auxiliary_tables(
+        &tx,
+        auxiliary,
+        model,
+        attributes,
+        resolved_srs,
+        &last_change,
+        &mut feature_layers,
+    )?;
+
+    update_feature_layer_extents(&tx, &feature_layers)?;
+    tx.commit()?;
+
+    if let Some(metadata_table) = metadata_table {
+        write_metadata_sidecar_gpkg(output, model, &metadata_table, resolved_srs, &last_change)?;
+    }
+
+    Ok(())
+}
+
+fn write_auxiliary_tables<'model>(
+    tx: &Transaction<'_>,
+    auxiliary: AuxiliaryTables<'model>,
+    model: &'model CityModel,
+    attributes: &ResolvedGpkgAttributes,
+    resolved_srs: &ResolvedSrs,
+    last_change: &str,
+    feature_layers: &mut BTreeMap<String, FeatureLayerState<'model>>,
+) -> Result<Option<MetadataTable<'model>>> {
+    if let Some((cityobject_hierarchy, semantic_hierarchy)) = auxiliary.hierarchy {
+        create_cityobject_hierarchy_table(tx, last_change)?;
+        insert_cityobject_hierarchy(tx, &cityobject_hierarchy)?;
+        create_semantic_hierarchy_table(tx, last_change)?;
+        insert_semantic_hierarchy(tx, &semantic_hierarchy)?;
+    }
+
+    if let Some(semantics_table) = auxiliary.semantics {
+        let (semantic_schema, semantic_indices) = projected_semantic_schema(
+            semantics_table.schema(),
+            attributes.projection.as_ref(),
+            Some(attributes.decisions.as_ref()),
+        );
+        create_semantics_table(tx, &semantic_schema, resolved_srs.srs_id, last_change)?;
+        let extent = insert_semantics_rows(
+            tx,
+            &SemanticRowsInsert {
+                semantics: &semantics_table,
+                schema: &semantic_schema,
+                indices: &semantic_indices,
+                attributes: attributes.value_context(model),
+                srs_id: resolved_srs.srs_id,
+            },
+        )?;
+        feature_layers.insert(
+            "semantics".to_string(),
+            FeatureLayerState {
+                insert_sql: String::new(),
+                schema: TableSchema::default(),
+                extent,
+            },
+        );
+    }
+
+    if let Some(address_table) = auxiliary.addresses {
+        create_address_table(tx, &address_table, resolved_srs.srs_id, last_change)?;
+        let extent = insert_address_rows(tx, &address_table, resolved_srs.srs_id)?;
+        feature_layers.insert(
+            "addresses".to_string(),
+            FeatureLayerState {
+                insert_sql: String::new(),
+                schema: TableSchema::default(),
+                extent,
+            },
+        );
+    }
+    Ok(auxiliary.metadata)
+}
+
+struct ResolvedGpkgAttributes {
+    projection: Option<GpkgAttributeProjection>,
+    specification: Option<Arc<crate::attributes::AttributeSpecification>>,
+    decisions: Arc<crate::attributes::AttributeDecisions>,
+}
+
+impl ResolvedGpkgAttributes {
+    fn value_context<'a>(&'a self, model: &'a CityModel) -> AttributeValueContext<'a> {
+        AttributeValueContext {
+            model,
+            projection: self.projection.as_ref(),
+            specification: self.specification.as_deref(),
+            decisions: Some(self.decisions.as_ref()),
+        }
+    }
+}
+
+fn resolve_gpkg_attributes(
+    model: &CityModel,
+    options: &GpkgExportOptions,
+) -> Result<ResolvedGpkgAttributes> {
+    let decisions = match (
+        &options.attribute_specification,
+        &options.attribute_decisions,
+    ) {
+        (_, Some(decisions)) => decisions.clone(),
+        (Some(specification), None) => {
+            let mut decisions = crate::attributes::AttributeDecisions::default();
+            decisions.observe_with_gpkg_options(
+                specification,
+                model,
+                crate::attributes::AttributeFormat::Gpkg,
+                None,
+                options.split_lod,
+                options.include_semantics,
+            )?;
+            decisions.finalize(
+                specification,
+                crate::attributes::AttributeFormat::Gpkg,
+                None,
+            )?;
+            Arc::new(decisions)
+        }
+        (None, None) => Arc::new(crate::attributes::AttributeDecisions::default()),
+    };
+    let projection = options.attribute_projection.clone().or_else(|| {
+        options
+            .attribute_specification
+            .as_ref()
+            .map(|specification| specification.gpkg_projection())
+    });
+    validate_gpkg_projection(projection.as_ref(), Some(decisions.as_ref()))?;
+    Ok(ResolvedGpkgAttributes {
+        projection,
+        specification: options.attribute_specification.clone(),
+        decisions,
+    })
+}
+
+fn validate_projected_layer_schemas(
+    options: &GpkgExportOptions,
+    attributes: &ResolvedGpkgAttributes,
+    cityobject_type_schemas: &BTreeMap<String, TableSchema<'_>>,
+) -> Result<()> {
+    if let Some(projection) = attributes.projection.as_ref() {
+        for container in projection
+            .containers
+            .iter()
+            .filter(|container| container.kind == "layer")
+        {
+            let (Some(cityobject_type), Some(geometry_family)) = (
+                container.city_object_type.as_deref(),
+                container.geometry_family.as_deref(),
+            ) else {
+                continue;
+            };
+            let Some(inferred) = cityobject_type_schemas.get(cityobject_type) else {
+                continue;
+            };
+            project_feature_schema(
+                inferred,
+                Some(projection),
+                &container.table_name,
+                cityobject_type,
+                geometry_family,
+                options
+                    .split_lod
+                    .then_some(container.lod.as_deref())
+                    .flatten(),
+                Some(attributes.decisions.as_ref()),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+struct AuxiliaryTables<'model> {
+    metadata: Option<MetadataTable<'model>>,
+    hierarchy: Option<(CityObjectHierarchyTable<'model>, SemanticHierarchyTable)>,
+    semantics: Option<SemanticPrimitiveTable<'model>>,
+    addresses: Option<AddressTable<'model>>,
+}
+
+fn prepare_auxiliary_tables<'model>(
+    model: &'model CityModel,
+    options: &GpkgExportOptions,
+) -> Result<AuxiliaryTables<'model>> {
     let metadata = if options.include_metadata {
         Some(tabulate_model_metadata(model)?)
     } else {
@@ -91,82 +397,82 @@ pub fn convert_to_gpkg<P: AsRef<Path>>(
         None
     };
 
-    if output.exists() {
-        fs::remove_file(output)
-            .with_context(|| format!("remove existing output {}", output.display()))?;
+    Ok(AuxiliaryTables {
+        metadata,
+        hierarchy,
+        semantics,
+        addresses,
+    })
+}
+
+fn validate_gpkg_projection(
+    projection: Option<&GpkgAttributeProjection>,
+    decisions: Option<&crate::attributes::AttributeDecisions>,
+) -> Result<()> {
+    let Some(projection) = projection else {
+        return Ok(());
+    };
+    for container in &projection.containers {
+        let structural_columns: &[&str] = match container.kind.as_str() {
+            "layer" => &[
+                "id",
+                "cityobject_id",
+                "cityobject_type",
+                "geometry_type",
+                "lod",
+                GPKG_GEOM_COLUMN_NAME,
+            ],
+            "semantics" => &[
+                "id",
+                "cityobject_id",
+                "geometry_id",
+                "semantic_id",
+                "primitive_ix",
+                "geometry_type",
+                "geometry_lod",
+                "semantic_type",
+                GPKG_GEOM_COLUMN_NAME,
+            ],
+            _ => &[],
+        };
+        let mut columns = HashSet::new();
+        for (input_name, attribute) in &container.attributes {
+            let decision = decisions.and_then(|decisions| {
+                decisions.field(
+                    crate::attributes::AttributeFormat::Gpkg,
+                    &container.table_name,
+                    input_name,
+                )
+            });
+            let storage = decision
+                .and_then(|decision| decision.output_storage.as_deref())
+                .unwrap_or(&attribute.storage);
+            if !matches!(storage, "INTEGER" | "REAL" | "TEXT") {
+                bail!(
+                    "unsupported GeoPackage storage {storage:?} for {}.{}",
+                    container.table_name,
+                    input_name
+                );
+            }
+            let folded = attribute.column.to_ascii_lowercase();
+            if structural_columns
+                .iter()
+                .any(|column| folded.eq_ignore_ascii_case(column))
+            {
+                bail!(
+                    "GeoPackage attribute column {:?} conflicts with a structural column in table {:?}",
+                    attribute.column,
+                    container.table_name
+                );
+            }
+            if !columns.insert(folded) {
+                bail!(
+                    "duplicate case-insensitive GeoPackage column in table {:?}",
+                    container.table_name
+                );
+            }
+        }
     }
-
-    let mut conn = Connection::open(output)
-        .with_context(|| format!("open GeoPackage {}", output.display()))?;
-    conn.execute_batch(&format!(
-        "PRAGMA application_id = {GPKG_APPLICATION_ID};\nPRAGMA user_version = {GPKG_USER_VERSION};\nPRAGMA foreign_keys = ON;\nPRAGMA journal_mode = OFF;\nPRAGMA synchronous = OFF;"
-    ))?;
-    let tx = conn.transaction()?;
-    let last_change: String = tx.query_row(SQLITE_LAST_CHANGE_SQL, [], |row| row.get(0))?;
-
-    create_core_tables(&tx)?;
-    insert_standard_spatial_ref_systems(&tx, &resolved_srs)?;
-
-    let mut used_table_names = HashSet::new();
-    let mut feature_layer_names = BTreeMap::new();
-    let mut feature_layers: BTreeMap<String, FeatureLayerState<'_>> = BTreeMap::new();
-
-    export_feature_layers(
-        &FeatureLayerExport {
-            tx: &tx,
-            model,
-            cityobject_rows: &cityobject_rows,
-            cityobject_type_schemas: &cityobject_type_schemas,
-            srs_id: resolved_srs.srs_id,
-            last_change: &last_change,
-            split_lod: options.split_lod,
-        },
-        &mut used_table_names,
-        &mut feature_layer_names,
-        &mut feature_layers,
-    )?;
-
-    if let Some((cityobject_hierarchy, semantic_hierarchy)) = hierarchy {
-        create_cityobject_hierarchy_table(&tx, &last_change)?;
-        insert_cityobject_hierarchy(&tx, &cityobject_hierarchy)?;
-        create_semantic_hierarchy_table(&tx, &last_change)?;
-        insert_semantic_hierarchy(&tx, &semantic_hierarchy)?;
-    }
-
-    if let Some(semantics_table) = semantics {
-        create_semantics_table(&tx, &semantics_table, resolved_srs.srs_id, &last_change)?;
-        let extent = insert_semantics_rows(&tx, &semantics_table, resolved_srs.srs_id)?;
-        feature_layers.insert(
-            "semantics".to_string(),
-            FeatureLayerState {
-                insert_sql: String::new(),
-                schema: TableSchema::default(),
-                extent,
-            },
-        );
-    }
-
-    if let Some(address_table) = addresses {
-        create_address_table(&tx, &address_table, resolved_srs.srs_id, &last_change)?;
-        let extent = insert_address_rows(&tx, &address_table, resolved_srs.srs_id)?;
-        feature_layers.insert(
-            "addresses".to_string(),
-            FeatureLayerState {
-                insert_sql: String::new(),
-                schema: TableSchema::default(),
-                extent,
-            },
-        );
-    }
-
-    update_feature_layer_extents(&tx, &feature_layers)?;
-
-    tx.commit()?;
-
-    if let Some(metadata_table) = metadata {
-        write_metadata_sidecar_gpkg(output, model, &metadata_table, &resolved_srs, &last_change)?;
-    }
-
     Ok(())
 }
 
@@ -178,6 +484,9 @@ struct FeatureLayerExport<'tx, 'conn, 'model, 'rows> {
     srs_id: i32,
     last_change: &'tx str,
     split_lod: bool,
+    attribute_projection: Option<GpkgAttributeProjection>,
+    attribute_specification: Option<Arc<crate::attributes::AttributeSpecification>>,
+    attribute_decisions: Option<Arc<crate::attributes::AttributeDecisions>>,
 }
 
 fn cityobject_type_schemas<'model>(
@@ -245,6 +554,10 @@ fn export_feature_layers<'model>(
                 geometry_family.clone(),
                 lod.clone(),
             );
+            let inferred_schema = export
+                .cityobject_type_schemas
+                .get(&cityobject_type)
+                .context("missing inferred schema for CityObject type")?;
             let layer_table_name = feature_layer_names
                 .entry(layer_key)
                 .or_insert_with(|| {
@@ -253,15 +566,19 @@ fn export_feature_layers<'model>(
                     unique_identifier(base, used_table_names)
                 })
                 .clone();
-            let state = match feature_layers.entry(layer_table_name) {
+            let state = match feature_layers.entry(layer_table_name.clone()) {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => {
                     let table_name = entry.key().clone();
-                    let schema = export
-                        .cityobject_type_schemas
-                        .get(&cityobject_type)
-                        .cloned()
-                        .unwrap_or_default();
+                    let schema = project_feature_schema(
+                        inferred_schema,
+                        export.attribute_projection.as_ref(),
+                        &table_name,
+                        &cityobject_type,
+                        &geometry_family,
+                        lod.as_deref(),
+                        export.attribute_decisions.as_deref(),
+                    )?;
                     create_feature_table(
                         export.tx,
                         &table_name,
@@ -288,6 +605,11 @@ fn export_feature_layers<'model>(
                     lod: geometry.lod().map(ToString::to_string),
                     geom_blob: encoded.blob,
                     schema: &state.schema,
+                    inferred_schema,
+                    table_name: &layer_table_name,
+                    projection: export.attribute_projection.as_ref(),
+                    specification: export.attribute_specification.as_deref(),
+                    decisions: export.attribute_decisions.as_deref(),
                 },
             )?;
         }
@@ -310,15 +632,23 @@ fn export_geometryless_cityobject<'model>(
             unique_identifier(sanitize_identifier(cityobject_type), used_table_names)
         })
         .clone();
-    let state = match feature_layers.entry(table_name) {
+    let inferred_schema = export
+        .cityobject_type_schemas
+        .get(cityobject_type)
+        .context("missing inferred schema for geometryless CityObject type")?;
+    let state = match feature_layers.entry(table_name.clone()) {
         Entry::Occupied(entry) => entry.into_mut(),
         Entry::Vacant(entry) => {
             let table_name = entry.key().clone();
-            let schema = export
-                .cityobject_type_schemas
-                .get(cityobject_type)
-                .cloned()
-                .unwrap_or_default();
+            let schema = project_feature_schema(
+                inferred_schema,
+                export.attribute_projection.as_ref(),
+                &table_name,
+                cityobject_type,
+                "",
+                None,
+                export.attribute_decisions.as_deref(),
+            )?;
             create_geometryless_cityobject_table(
                 export.tx,
                 &table_name,
@@ -334,11 +664,185 @@ fn export_geometryless_cityobject<'model>(
     };
     insert_geometryless_cityobject_row(
         export.tx,
-        &state.insert_sql,
-        export.model,
-        row,
-        &state.schema,
+        &GeometrylessRowInsert {
+            insert_sql: &state.insert_sql,
+            model: export.model,
+            row,
+            schema: &state.schema,
+            inferred_schema,
+            table_name: &table_name,
+            attributes: AttributeValueContext {
+                model: export.model,
+                projection: export.attribute_projection.as_ref(),
+                specification: export.attribute_specification.as_deref(),
+                decisions: export.attribute_decisions.as_deref(),
+            },
+        },
     )
+}
+
+fn project_feature_schema<'model>(
+    inferred: &TableSchema<'model>,
+    projection: Option<&GpkgAttributeProjection>,
+    table_name: &str,
+    cityobject_type: &str,
+    geometry_family: &str,
+    lod: Option<&str>,
+    decisions: Option<&crate::attributes::AttributeDecisions>,
+) -> Result<TableSchema<'model>> {
+    let Some(projection) = projection else {
+        return Ok(inferred.clone());
+    };
+    let containers = projection
+        .containers
+        .iter()
+        .filter(|container| {
+            container.kind == "layer"
+                && container.table_name == table_name
+                && container
+                    .city_object_type
+                    .as_deref()
+                    .is_none_or(|value| value == cityobject_type)
+                && container
+                    .geometry_family
+                    .as_deref()
+                    .is_none_or(|value| value == geometry_family)
+                && (lod.is_none()
+                    || container
+                        .lod
+                        .as_deref()
+                        .is_none_or(|value| Some(value) == lod))
+        })
+        .collect::<Vec<_>>();
+    if containers.is_empty() {
+        return Ok(TableSchema {
+            columns: inferred
+                .columns
+                .iter()
+                .filter(|column| column.origin != crate::ColumnOrigin::Attributes)
+                .cloned()
+                .collect(),
+        });
+    }
+    let mut columns = Vec::new();
+    for column in &inferred.columns {
+        if column.origin != crate::ColumnOrigin::Attributes {
+            columns.push(column.clone());
+            continue;
+        }
+        let Some(name) = column.path.first().copied() else {
+            continue;
+        };
+        let Some(projected) = containers
+            .iter()
+            .find_map(|container| container.attributes.get(name))
+        else {
+            continue;
+        };
+        let decision = decisions.and_then(|decisions| {
+            decisions.field(crate::attributes::AttributeFormat::Gpkg, table_name, name)
+        });
+        let storage = decision
+            .and_then(|decision| decision.output_storage.as_deref())
+            .unwrap_or(&projected.storage);
+        let json_encoding = decision.map_or(
+            projected.json_encoding,
+            crate::attributes::AttributeFieldDecision::json_encoding,
+        );
+        let mut projected_column = column.clone();
+        projected_column.name = column.projected_name_with_root(&projected.column);
+        projected_column.logical_type = logical_type_for_storage(storage, json_encoding)
+            .ok_or_else(|| {
+                anyhow::anyhow!("unsupported GeoPackage storage {storage:?} for {name:?}")
+            })?;
+        // Attribute columns stay nullable even when the semantic catalogue is stricter.
+        projected_column.nullable = true;
+        columns.push(projected_column);
+    }
+    let mut unique_names = HashSet::new();
+    for column in &columns {
+        ensure!(
+            unique_names.insert(column.name.to_ascii_lowercase()),
+            "projected GeoPackage table {table_name:?} contains duplicate column {:?}",
+            column.name
+        );
+    }
+    Ok(TableSchema { columns })
+}
+
+fn projected_semantic_schema<'model>(
+    inferred: &TableSchema<'model>,
+    projection: Option<&GpkgAttributeProjection>,
+    decisions: Option<&crate::attributes::AttributeDecisions>,
+) -> (TableSchema<'model>, Vec<usize>) {
+    let Some(projection) = projection else {
+        return (inferred.clone(), (0..inferred.columns.len()).collect());
+    };
+    let mut projected = Vec::new();
+    let mut indices = Vec::new();
+    let mut included = HashSet::new();
+    for container in projection
+        .containers
+        .iter()
+        .filter(|container| container.kind == "semantics" && container.table_name == "semantics")
+    {
+        for (source_name, attribute) in &container.attributes {
+            if !included.insert(source_name.as_str()) {
+                continue;
+            }
+            let sources = inferred
+                .columns
+                .iter()
+                .enumerate()
+                .filter(|(_, column)| {
+                    column.origin == crate::ColumnOrigin::SemanticAttributes
+                        && column.path.first().is_some_and(|name| *name == source_name)
+                })
+                .collect::<Vec<_>>();
+            if sources.is_empty() {
+                continue;
+            }
+            let decision = decisions.and_then(|decisions| {
+                decisions.field(
+                    crate::attributes::AttributeFormat::Gpkg,
+                    "semantics",
+                    source_name,
+                )
+            });
+            let storage = decision
+                .and_then(|decision| decision.output_storage.as_deref())
+                .unwrap_or(&attribute.storage);
+            let json_encoding = decision.map_or(
+                attribute.json_encoding,
+                crate::attributes::AttributeFieldDecision::json_encoding,
+            );
+            let Some(logical_type) = logical_type_for_storage(storage, json_encoding) else {
+                continue;
+            };
+            for (index, source) in sources {
+                let mut column = source.clone();
+                column.name = source.projected_name_with_root(&attribute.column);
+                column.logical_type = logical_type.clone();
+                column.nullable = true;
+                projected.push(column);
+                indices.push(index);
+            }
+        }
+    }
+    (TableSchema { columns: projected }, indices)
+}
+
+fn logical_type_for_storage<'model>(
+    storage: &str,
+    json_encoding: bool,
+) -> Option<LogicalType<'model>> {
+    match storage {
+        "INTEGER" => Some(LogicalType::Int64),
+        "REAL" => Some(LogicalType::Float64),
+        "TEXT" if json_encoding => Some(LogicalType::Json),
+        "TEXT" => Some(LogicalType::Utf8),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -782,6 +1286,25 @@ struct FeatureRowInsert<'row, 'model> {
     lod: Option<String>,
     geom_blob: Vec<u8>,
     schema: &'row TableSchema<'model>,
+    inferred_schema: &'row TableSchema<'model>,
+    table_name: &'row str,
+    projection: Option<&'row GpkgAttributeProjection>,
+    specification: Option<&'row crate::attributes::AttributeSpecification>,
+    decisions: Option<&'row crate::attributes::AttributeDecisions>,
+}
+
+struct AttributeValueContext<'a> {
+    model: &'a CityModel,
+    projection: Option<&'a GpkgAttributeProjection>,
+    specification: Option<&'a crate::attributes::AttributeSpecification>,
+    decisions: Option<&'a crate::attributes::AttributeDecisions>,
+}
+
+struct AttributeField<'a> {
+    kind: &'a str,
+    location: &'a str,
+    input_name: &'a str,
+    source_value: Option<&'a cityjson_lib::cityjson_types::v2_0::OwnedAttributeValue>,
 }
 
 fn insert_feature_row(
@@ -802,10 +1325,37 @@ fn insert_feature_row(
             .columns
             .iter()
             .map(|column| {
-                sqlite_value_from_tabular_value(
-                    feature.model,
-                    feature.row.value_for_schema_column(column)?,
-                )
+                let source_column = feature
+                    .inferred_schema
+                    .columns
+                    .iter()
+                    .find(|source| source.origin == column.origin && source.path == column.path)
+                    .context("projected attribute has no inferred source column")?;
+                let value = feature.row.value_for_schema_column(source_column)?;
+                if column.origin == crate::ColumnOrigin::Attributes {
+                    let name = column
+                        .path
+                        .first()
+                        .copied()
+                        .context("attribute column has no source name")?;
+                    sqlite_value_for_attribute(
+                        value,
+                        &AttributeValueContext {
+                            model: feature.model,
+                            projection: feature.projection,
+                            specification: feature.specification,
+                            decisions: feature.decisions,
+                        },
+                        &AttributeField {
+                            kind: "layer",
+                            location: feature.table_name,
+                            input_name: name,
+                            source_value: feature.row.source_attribute_path(&column.path),
+                        },
+                    )
+                } else {
+                    sqlite_value_from_tabular_value(feature.model, value)
+                }
             })
             .collect::<Result<Vec<_>>>()?,
     );
@@ -814,27 +1364,60 @@ fn insert_feature_row(
     Ok(())
 }
 
+struct GeometrylessRowInsert<'a, 'row, 'model> {
+    insert_sql: &'a str,
+    model: &'model CityModel,
+    row: &'row CityObjectRow<'row, 'model>,
+    schema: &'a TableSchema<'model>,
+    inferred_schema: &'a TableSchema<'model>,
+    table_name: &'a str,
+    attributes: AttributeValueContext<'a>,
+}
+
 fn insert_geometryless_cityobject_row(
     tx: &Transaction<'_>,
-    insert_sql: &str,
-    model: &CityModel,
-    row: &CityObjectRow<'_, '_>,
-    schema: &TableSchema<'_>,
+    insert: &GeometrylessRowInsert<'_, '_, '_>,
 ) -> Result<()> {
     let mut params = vec![
-        SqlValue::Text(row.cityobject_id.to_string()),
-        SqlValue::Text(row.cityobject_type_name().to_string()),
+        SqlValue::Text(insert.row.cityobject_id.to_string()),
+        SqlValue::Text(insert.row.cityobject_type_name().to_string()),
     ];
     params.extend(
-        schema
+        insert
+            .schema
             .columns
             .iter()
             .map(|column| {
-                sqlite_value_from_tabular_value(model, row.value_for_schema_column(column)?)
+                let source_column = insert
+                    .inferred_schema
+                    .columns
+                    .iter()
+                    .find(|source| source.origin == column.origin && source.path == column.path)
+                    .context("projected attribute has no inferred source column")?;
+                let value = insert.row.value_for_schema_column(source_column)?;
+                if column.origin == crate::ColumnOrigin::Attributes {
+                    let name = column
+                        .path
+                        .first()
+                        .copied()
+                        .context("attribute column has no source name")?;
+                    sqlite_value_for_attribute(
+                        value,
+                        &insert.attributes,
+                        &AttributeField {
+                            kind: "layer",
+                            location: insert.table_name,
+                            input_name: name,
+                            source_value: insert.row.source_attribute_path(&column.path),
+                        },
+                    )
+                } else {
+                    sqlite_value_from_tabular_value(insert.model, value)
+                }
             })
             .collect::<Result<Vec<_>>>()?,
     );
-    let mut statement = tx.prepare_cached(insert_sql)?;
+    let mut statement = tx.prepare_cached(insert.insert_sql)?;
     statement.execute(params_from_iter(params))?;
     Ok(())
 }
@@ -912,7 +1495,7 @@ fn insert_semantic_hierarchy(
 
 fn create_semantics_table(
     tx: &Transaction<'_>,
-    semantics: &SemanticPrimitiveTable<'_>,
+    schema: &TableSchema<'_>,
     srs_id: i32,
     last_change: &str,
 ) -> Result<()> {
@@ -927,7 +1510,7 @@ fn create_semantics_table(
         "semantic_type TEXT NOT NULL".to_string(),
         format!("{} GEOMETRY NOT NULL", quote_ident(GPKG_GEOM_COLUMN_NAME)),
     ];
-    columns.extend(semantics.schema().columns.iter().map(|column| {
+    columns.extend(schema.columns.iter().map(|column| {
         format!(
             "{} {}",
             quote_ident(&column.name),
@@ -950,23 +1533,30 @@ fn create_semantics_table(
     Ok(())
 }
 
+struct SemanticRowsInsert<'a, 'model> {
+    semantics: &'a SemanticPrimitiveTable<'model>,
+    schema: &'a TableSchema<'model>,
+    indices: &'a [usize],
+    attributes: AttributeValueContext<'a>,
+    srs_id: i32,
+}
+
 fn insert_semantics_rows(
     tx: &Transaction<'_>,
-    semantics: &SemanticPrimitiveTable<'_>,
-    srs_id: i32,
+    insert: &SemanticRowsInsert<'_, '_>,
 ) -> Result<Option<[f64; 6]>> {
-    let insert_sql = semantic_insert_sql(semantics.schema());
+    let insert_sql = semantic_insert_sql(insert.schema);
     let mut statement = tx.prepare(&insert_sql)?;
     let mut extent = None;
-    for row in semantics.rows() {
+    for row in insert.semantics.rows() {
         let fixed = row.fixed();
         let Some(semantic_id) = fixed.semantic_id else {
             continue;
         };
         let semantic_type = fixed
             .semantic_type_name()
-            .map_or(String::new(), |semantic_type| semantic_type.to_string());
-        let encoded = semantic_primitive_geometry(semantics.model(), fixed)?;
+            .map_or_else(String::new, |semantic_type| semantic_type.to_string());
+        let encoded = semantic_primitive_geometry(insert.semantics.model(), fixed)?;
         extent = union_bbox(extent, encoded.bbox);
         let mut params = vec![
             SqlValue::Text(fixed.cityobject_id.to_string()),
@@ -983,12 +1573,39 @@ fn insert_semantics_rows(
                 &encoded.wkb,
                 encoded.bbox,
                 false,
-                srs_id,
+                insert.srs_id,
             )),
         ];
         params.extend(
-            row.values()
-                .map(|value| sqlite_value_from_tabular_value(semantics.model(), value?))
+            insert
+                .indices
+                .iter()
+                .enumerate()
+                .map(|(projected_index, index)| {
+                    let value = row
+                        .value(*index)
+                        .context("semantic attribute index is outside inferred schema")??;
+                    let column = insert
+                        .schema
+                        .columns
+                        .get(projected_index)
+                        .context("semantic projection column is outside projected schema")?;
+                    let name = column
+                        .path
+                        .first()
+                        .copied()
+                        .context("semantic attribute column has no source name")?;
+                    sqlite_value_for_attribute(
+                        value,
+                        &insert.attributes,
+                        &AttributeField {
+                            kind: "semantics",
+                            location: "semantics",
+                            input_name: name,
+                            source_value: row.source_attribute_path(&column.path),
+                        },
+                    )
+                })
                 .collect::<Result<Vec<_>>>()?,
         );
         statement.execute(params_from_iter(params))?;
@@ -1027,6 +1644,136 @@ fn semantic_insert_sql(schema: &crate::TableSchema<'_>) -> String {
 fn sqlite_integer(value: u64, column: &str) -> Result<i64> {
     i64::try_from(value)
         .with_context(|| format!("{column} value {value} does not fit in SQLite INTEGER"))
+}
+
+fn projected_attribute<'a>(
+    projection: Option<&'a GpkgAttributeProjection>,
+    kind: &str,
+    table_name: &str,
+    input_name: &str,
+) -> Option<&'a GpkgProjectedAttribute> {
+    projection?
+        .containers
+        .iter()
+        .filter(|container| container.kind == kind && container.table_name == table_name)
+        .find_map(|container| container.attributes.get(input_name))
+}
+
+fn sqlite_value_for_attribute(
+    value: Value<'_, '_>,
+    context: &AttributeValueContext<'_>,
+    field: &AttributeField<'_>,
+) -> Result<SqlValue> {
+    if matches!(value, Value::Null) {
+        return Ok(SqlValue::Null);
+    }
+    let decision = context.decisions.and_then(|decisions| {
+        decisions.field(
+            crate::attributes::AttributeFormat::Gpkg,
+            field.location,
+            field.input_name,
+        )
+    });
+    let compatible = decision.is_none_or(crate::attributes::AttributeFieldDecision::compatible);
+    let json_encoding = decision.map_or_else(
+        || {
+            projected_attribute(
+                context.projection,
+                field.kind,
+                field.location,
+                field.input_name,
+            )
+            .is_some_and(|attribute| attribute.json_encoding)
+        },
+        crate::attributes::AttributeFieldDecision::json_encoding,
+    );
+    let preserve_source = !compatible || json_encoding;
+    let original = if preserve_source {
+        field
+            .source_value
+            .map(|source| crate::tabular::attribute_value_to_json(context.model, source))
+            .transpose()?
+            .unwrap_or(value_to_json(context.model, value)?)
+    } else {
+        value_to_json(context.model, value)?
+    };
+    let converted = if compatible {
+        match (
+            context.specification,
+            projected_attribute(
+                context.projection,
+                field.kind,
+                field.location,
+                field.input_name,
+            ),
+        ) {
+            (Some(specification), Some(projected)) => {
+                let mut projection = serde_json::Map::new();
+                projection.insert(
+                    "type".to_string(),
+                    serde_json::Value::String(projected.storage.clone()),
+                );
+                let projection = serde_json::Value::Object(projection);
+                specification
+                    .convert_attribute_value(field.input_name, &original, &projection)
+                    .with_context(|| {
+                        format!(
+                            "convert GPKG attribute {}.{}",
+                            field.location, field.input_name
+                        )
+                    })?
+            }
+            _ => original.clone(),
+        }
+    } else {
+        original.clone()
+    };
+    if json_encoding {
+        return Ok(SqlValue::Text(serde_json::to_string(&converted)?));
+    }
+    let storage = decision
+        .and_then(|decision| decision.output_storage.as_deref())
+        .or_else(|| {
+            projected_attribute(
+                context.projection,
+                field.kind,
+                field.location,
+                field.input_name,
+            )
+            .map(|attribute| attribute.storage.as_str())
+        })
+        .unwrap_or("TEXT");
+    sqlite_value_from_json(converted, storage)
+}
+
+fn sqlite_value_from_json(value: serde_json::Value, storage: &str) -> Result<SqlValue> {
+    Ok(match storage {
+        "INTEGER" => match value {
+            serde_json::Value::Bool(value) => SqlValue::Integer(i64::from(value)),
+            serde_json::Value::Number(value) => {
+                if let Some(value) = value.as_i64() {
+                    SqlValue::Integer(value)
+                } else if let Some(value) = value.as_u64() {
+                    SqlValue::Integer(
+                        i64::try_from(value)
+                            .context("unsigned attribute exceeds SQLite INTEGER")?,
+                    )
+                } else {
+                    bail!("converted attribute is not an integer for INTEGER storage")
+                }
+            }
+            _ => bail!("converted attribute is not an integer for INTEGER storage"),
+        },
+        "REAL" => match value.as_f64() {
+            Some(value) if value.is_finite() => SqlValue::Real(value),
+            _ => bail!("converted attribute is not a finite number for REAL storage"),
+        },
+        "TEXT" => match value {
+            serde_json::Value::String(value) => SqlValue::Text(value),
+            other => SqlValue::Text(serde_json::to_string(&other)?),
+        },
+        other => bail!("unsupported GeoPackage attribute storage {other:?}"),
+    })
 }
 
 /// Writes the projected metadata for one `CityJSON` model to a `GeoPackage`.

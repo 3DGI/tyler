@@ -41,16 +41,19 @@ pub struct Cli {
     /// You can specify it multiple times.
     #[arg(long, value_enum)]
     pub object_type: Option<Vec<crate::parser::CityObjectType>>,
-    /// The CityObject attribute name and value type to include as feature attribute when the
-    /// output is 3D Tiles. Format: <attribute_name>:<attribute_type>,<attribute_name>:<attribute_type>
-    /// eg: 'name1:string,name2:bool'.
-    /// Possible value types are, 'bool', 'int', 'float', 'string'.
-    #[arg(long, value_delimiter = ',')]
-    pub object_attributes: Option<Vec<String>>,
+    /// Attribute specification manifest to use for CityJSON, GeoPackage, or Tiles attributes.
+    #[arg(long = "attribute-specification")]
+    pub attribute_specification: Option<PathBuf>,
+    /// Select the exact Tiles projection entry by selector.lod.
+    #[arg(long = "attribute-tileset")]
+    pub attribute_tileset: Option<String>,
+    /// Print up to 100 individual attribute diagnostics.
+    #[arg(long)]
+    pub verbose: bool,
     /// The metadata class to assign to the property table when the output is
     /// 3D Tiles (https://github.com/CesiumGS/glTF/tree/3d-tiles-next/extensions/2.0/Vendor/EXT_structural_metadata#class).
-    #[arg(long = "3dtiles-metadata-class", default_value = "citymodel")]
-    pub cesium3dtiles_metadata_class: String,
+    #[arg(long = "3dtiles-metadata-class")]
+    pub cesium3dtiles_metadata_class: Option<String>,
     /// Create implicit tiling when the output format is 3D Tiles (https://docs.ogc.org/cs/22-025r4/22-025r4.html#toc31).
     /// By default, explicit tiling is created for the 3D Tiles output.
     #[arg(long = "3dtiles-implicit")]
@@ -697,6 +700,33 @@ mod tests {
         assert!(otypes.contains(&crate::parser::CityObjectType::PlantCover));
     }
 
+    /// Manifest and Tiles class selectors parse as typed CLI options.
+    #[test]
+    fn verify_attribute_specification_flags() {
+        let dataset_dir = legacy_dataset_dir();
+        let mut args = required_args(&dataset_dir);
+        args.extend([
+            "--attribute-specification".to_string(),
+            "resources/attribute-specification.json".to_string(),
+            "--attribute-tileset".to_string(),
+            "lod22".to_string(),
+            "--3dtiles-metadata-class".to_string(),
+            "custom-class".to_string(),
+        ]);
+        let cli = Cli::try_parse_from(args).unwrap();
+        assert_eq!(
+            cli.attribute_specification.as_deref(),
+            Some(std::path::Path::new(
+                "resources/attribute-specification.json"
+            ))
+        );
+        assert_eq!(cli.attribute_tileset.as_deref(), Some("lod22"));
+        assert_eq!(
+            cli.cesium3dtiles_metadata_class.as_deref(),
+            Some("custom-class")
+        );
+    }
+
     /// CLI arguments review item 10: `--include-parent-attributes` remains the
     /// supported flag after removing `--bag3d-attributes-per-part`.
     #[test]
@@ -720,27 +750,6 @@ mod tests {
         ]);
         let cli = Cli::try_parse_from(args).unwrap();
         assert!((cli.cesium3dtiles_geometric_error_factor - 0.05).abs() < f64::EPSILON);
-    }
-
-    /// CLI arguments review item 8: `--object-attributes` now accepts a
-    /// comma-separated `name:type` mapping list and splits it into entries.
-    #[test]
-    fn verify_object_attributes_csv_mapping() {
-        let dataset_dir = legacy_dataset_dir();
-        let mut args = required_args(&dataset_dir);
-        args.extend([
-            "--object-attributes".to_string(),
-            "name:string,levels:int,occupied:bool".to_string(),
-        ]);
-        let cli = Cli::try_parse_from(args).unwrap();
-        assert_eq!(
-            cli.object_attributes,
-            Some(vec![
-                "name:string".to_string(),
-                "levels:int".to_string(),
-                "occupied:bool".to_string()
-            ])
-        );
     }
 
     #[test]

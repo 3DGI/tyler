@@ -36,6 +36,119 @@ fn write_ndjson_dataset(prefix: &str, metadata: &str, feature_blobs: &[String]) 
     dataset
 }
 
+fn write_attribute_bundle(prefix: &str) -> PathBuf {
+    let bundle = unique_test_dir(prefix);
+    let semantic = serde_json::json!({
+        "as_text": {"type":"string", "semanticType":"name", "source":"test", "nullable":true, "description":{"en":"text"}},
+        "as_bool": {"type":"bool", "semanticType":"flag", "source":"test", "nullable":true, "description":{"en":"boolean"}},
+        "as_int": {"type":"int", "semanticType":"count", "source":"test", "nullable":true, "description":{"en":"integer"}},
+        "as_float": {"type":"float", "semanticType":"measure", "source":"test", "nullable":true, "precision":1, "description":{"en":"float"}},
+        "collision": {"type":"float", "semanticType":"measure", "source":"test", "nullable":true, "description":{"en":"f32 marker collision"}}
+    });
+    let cityjson = serde_json::json!({
+        "format":"cityjson",
+        "objects":{"Building":{"attributes":{
+            "as_text":{"type":"string"}, "as_bool":{"type":"boolean"},
+            "as_int":{"type":"number"}, "as_float":{"type":"number"}, "collision":{"type":"number"}
+        }}},
+        "semanticSurfaces":{}
+    });
+    let gpkg = serde_json::json!({"format":"gpkg", "containers":[]});
+    let tiles = serde_json::json!({
+        "format":"ogc3dtiles",
+        "tilesets":[{"selector":{"lod":"2.2"},"class":"test_building","properties":{
+            "as_text":{"componentType":"STRING"},
+            "as_bool":{"componentType":"INT8","encoding":"boolean-integer"},
+            "as_int":{"componentType":"INT32"},
+            "as_float":{"componentType":"FLOAT32"},
+            "collision":{"componentType":"FLOAT32","noData":1.0}
+        }}]
+    });
+    fs::write(
+        bundle.join("semantic.json"),
+        serde_json::to_vec(&semantic).unwrap(),
+    )
+    .expect("write semantic catalogue");
+    fs::write(
+        bundle.join("cityjson.json"),
+        serde_json::to_vec(&cityjson).unwrap(),
+    )
+    .expect("write CityJSON projection");
+    fs::write(bundle.join("gpkg.json"), serde_json::to_vec(&gpkg).unwrap())
+        .expect("write GeoPackage projection");
+    fs::write(
+        bundle.join("tiles.json"),
+        serde_json::to_vec(&tiles).unwrap(),
+    )
+    .expect("write Tiles projection");
+    let manifest = serde_json::json!({
+        "contractVersion":"1.0", "semantic":"semantic.json",
+        "projections":{"cityjson":"cityjson.json", "gpkg":"gpkg.json", "ogc3dtiles":"tiles.json"}
+    });
+    let path = bundle.join("manifest.json");
+    fs::write(&path, serde_json::to_vec(&manifest).unwrap()).expect("write attribute manifest");
+    path
+}
+
+fn write_cityjsonseq_attribute_bundle(prefix: &str) -> PathBuf {
+    let bundle = unique_test_dir(prefix);
+    let semantic = serde_json::json!({
+        "mixed": {"type":"float", "semanticType":"measure", "source":"test", "nullable":true, "description":{"en":"mixed numeric input"}},
+        "rounded": {"type":"float", "semanticType":"measure", "source":"test", "nullable":true, "precision":1, "description":{"en":"rounded number"}},
+        "large_as_float": {"type":"float", "semanticType":"measure", "source":"test", "nullable":true, "description":{"en":"large integer float conversion"}},
+        "exact_float": {"type":"float", "semanticType":"measure", "source":"test", "nullable":true, "description":{"en":"exact integer float conversion"}},
+        "category_float": {"type":"float", "semanticType":"category", "source":"test", "nullable":true, "values":{"1.00":{"en":"one"},"2.0":{"en":"two"}}, "description":{"en":"float category"}},
+        "category_bool": {"type":"bool", "semanticType":"category", "source":"test", "nullable":true, "values":{"YES":{"en":"yes"},"NO":{"en":"no"}}, "description":{"en":"boolean category"}},
+        "array_value": {"type":"array", "semanticType":"collection", "source":"test", "nullable":true, "items":{"type":"int","semanticType":"count","nullable":false,"description":{"en":"array item"}}, "description":{"en":"integer array"}},
+        "event_date": {"type":"date", "semanticType":"date", "source":"test", "nullable":true, "valueFormat":"%Y-%m-%d", "description":{"en":"date"}},
+        "event_datetime": {"type":"datetime", "semanticType":"date-time", "source":"test", "nullable":true, "valueFormat":"%Y-%m-%dT%H:%M:%S%:z", "description":{"en":"offset datetime"}},
+        "required": {"type":"string", "semanticType":"name", "source":"test", "nullable":false, "description":{"en":"required name"}},
+        "missing_required": {"type":"string", "semanticType":"name", "source":"test", "nullable":false, "description":{"en":"intentionally absent name"}}
+    });
+    let attributes = serde_json::json!({
+        "mixed":{"type":"number"}, "rounded":{"type":"number"},
+        "large_as_float":{"type":"number"}, "exact_float":{"type":"number"},
+        "category_float":{"type":"number"}, "category_bool":{"type":"boolean"},
+        "array_value":{"type":"array"},
+        "event_date":{"type":"string"}, "event_datetime":{"type":"string"}, "required":{"type":"string"},
+        "missing_required":{"type":"string"}
+    });
+    let cityjson = serde_json::json!({
+        "format":"cityjson",
+        "objects":{"Building":{"attributes":attributes}, "BuildingPart":{"attributes":attributes}},
+        "semanticSurfaces":{}
+    });
+    let gpkg = serde_json::json!({"format":"gpkg", "containers":[]});
+    let tiles = serde_json::json!({
+        "format":"ogc3dtiles",
+        "tilesets":[{"selector":{"lod":"2.2"},"class":"test_building","properties":{}}]
+    });
+    fs::write(
+        bundle.join("semantic.json"),
+        serde_json::to_vec(&semantic).unwrap(),
+    )
+    .expect("write semantic catalogue");
+    fs::write(
+        bundle.join("cityjson.json"),
+        serde_json::to_vec(&cityjson).unwrap(),
+    )
+    .expect("write CityJSON projection");
+    fs::write(bundle.join("gpkg.json"), serde_json::to_vec(&gpkg).unwrap())
+        .expect("write GeoPackage projection");
+    fs::write(
+        bundle.join("tiles.json"),
+        serde_json::to_vec(&tiles).unwrap(),
+    )
+    .expect("write Tiles projection");
+    let manifest = serde_json::json!({
+        "contractVersion":"1.0", "semantic":"semantic.json",
+        "projections":{"cityjson":"cityjson.json", "gpkg":"gpkg.json", "ogc3dtiles":"tiles.json"}
+    });
+    let path = bundle.join("manifest.json");
+    fs::write(&path, serde_json::to_vec(&manifest).unwrap()).expect("write attribute manifest");
+    path
+}
+
 fn run_tyler(dataset: &Path, output: &Path, args: &[&str]) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_tyler"));
     command.arg(dataset).arg("--output").arg(output);
@@ -546,9 +659,10 @@ fn cityjsonfeature_buildingpart_filter_does_not_duplicate_cityobjects() {
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(
-        !stderr.contains("duplicate CityObject id") && !stdout.contains("duplicate CityObject id"),
-        "Tyler should not duplicate CityObjects while filtering the fixture\nstdout:\n{stdout}\nstderr:\n{stderr}"
-    );
+                !stderr.contains("duplicate CityObject id")
+                    && !stdout.contains("duplicate CityObject id"),
+                "Tyler should not duplicate CityObjects while filtering the fixture\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
 
             let mut cityjson_tiles = Vec::new();
             collect_paths_with_suffix(
@@ -579,18 +693,12 @@ fn cityjsonfeature_buildingpart_filter_does_not_duplicate_cityobjects() {
     }
 }
 
-#[test]
-fn format_cityjsonseq_writes_feature_stream_tiles_matching_debug_shape() {
-    let metadata = read_fixture("resources/data/3dbag_x00.city.json");
-    let feature = read_fixture("resources/data/3dbag_feature_x71.city.jsonl");
-    let dataset = write_ndjson_dataset("format-cityjsonseq", &metadata, &[feature]);
-    let output_dir = unique_test_dir("format-cityjsonseq-output");
-
+fn assert_cityjsonseq_debug_output(dataset: &Path, output_dir: &Path) {
     let mut previous = Vec::new();
     for label in ["", "-lod2.2", "-LoD_3-v1"] {
         let output = run_tyler(
-            &dataset,
-            &output_dir,
+            dataset,
+            output_dir,
             &[
                 "--format",
                 "cityjsonseq",
@@ -603,50 +711,219 @@ fn format_cityjsonseq_writes_feature_stream_tiles_matching_debug_shape() {
             .collect::<Vec<_>>(),
         );
         assert_success(&output, "CityJSONSeq format run");
-
         let mut output_streams = Vec::new();
         collect_paths_with_suffix(
-            &output_dir.join("tiles"),
+            output_dir.join("tiles").as_path(),
             &format!("{label}.city.jsonl"),
             &mut output_streams,
         );
         assert_full_tile_file_names(&output_dir.join("tiles"), &output_streams, label);
         assert!(
             !output_streams.is_empty(),
-            "expected CityJSONSeq tiles under {}",
-            output_dir.join("t").display()
+            "expected CityJSONSeq output streams"
         );
         let mut debug_streams = Vec::new();
         collect_paths_with_suffix(
-            &output_dir.join("debug").join("inputs"),
+            &output_dir.join("debug/inputs"),
             ".city.jsonl",
             &mut debug_streams,
         );
         assert!(
             !debug_streams.is_empty(),
-            "expected debug CityJSONSeq streams under {}",
-            output_dir.join("debug").join("inputs").display()
+            "expected debug CityJSONSeq streams"
         );
-        assert_full_tile_file_names(&output_dir.join("debug").join("inputs"), &debug_streams, "");
-
-        let output_items = fs::read_to_string(&output_streams[0]).expect("read output stream");
-        let debug_items = fs::read_to_string(&debug_streams[0]).expect("read debug stream");
-        let output_types = output_items
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .map(read_json_line_type)
-            .collect::<Vec<_>>();
-        let debug_types = debug_items
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .map(read_json_line_type)
-            .collect::<Vec<_>>();
-        assert_eq!(output_types, debug_types);
+        assert_full_tile_file_names(&output_dir.join("debug/inputs"), &debug_streams, "");
+        let read_types = |path: &Path| {
+            fs::read_to_string(path)
+                .expect("read CityJSONSeq stream")
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .map(read_json_line_type)
+                .collect::<Vec<_>>()
+        };
+        let output_types = read_types(&output_streams[0]);
+        assert_eq!(output_types, read_types(&debug_streams[0]));
         assert_eq!(output_types.first().map(String::as_str), Some("CityJSON"));
         assert!(output_types.iter().any(|kind| kind == "CityJSONFeature"));
         assert!(!output_dir.join("tileset.json").exists());
-        assert_published_files_unchanged(&output_dir, &mut previous);
+        assert_published_files_unchanged(output_dir, &mut previous);
     }
+}
+
+fn schema_cityjsonseq_dataset(metadata: &str) -> (PathBuf, PathBuf) {
+    let synthetic_features = [
+        serde_json::json!({
+            "type":"CityJSONFeature", "id":"feature-one",
+            "CityObjects":{
+                "parent-one":{"type":"Building","attributes":{"required":"inherited-one"},"children":["building-one"]},
+                "building-one":{"type":"BuildingPart","parents":["parent-one"],"attributes":{
+                    "mixed":"12.0", "rounded":1.25, "large_as_float":9_007_199_254_740_993_u64,
+                    "exact_float":18_014_398_509_481_984_u64, "category_float":1.0, "category_bool":"YES",
+                    "array_value":[1,null,3], "event_date":"2024-02-31"
+                },"geometry":[{"type":"MultiSurface","lod":"1","boundaries":[[[0,1,2],[0,2,3]]]}]}
+            },
+            "vertices":[[0,0,0],[4,0,0],[4,4,0],[0,4,0]]
+        }),
+        serde_json::json!({
+            "type":"CityJSONFeature", "id":"feature-two",
+            "CityObjects":{
+                "parent-two":{"type":"Building","attributes":{"required":"inherited-two"},"children":["building-two"]},
+                "building-two":{"type":"BuildingPart","parents":["parent-two"],"attributes":{
+                    "mixed":"not-a-number", "rounded":1.75, "large_as_float":2,
+                    "exact_float":3.0, "category_float":2.0, "category_bool":"true",
+                    "array_value":"[1,2]", "event_date":"2024-02-29", "required":"child-value"
+                },"geometry":[{"type":"MultiSurface","lod":"1","boundaries":[[[0,1,2],[0,2,3]]]}]}
+            },
+            "vertices":[[1_000_000,0,0],[1_000_004,0,0],[1_000_004,4,0],[1_000_000,4,0]]
+        }),
+    ]
+    .map(|mut feature| {
+        let object_id = if feature["CityObjects"].get("building-one").is_some() { "building-one" } else { "building-two" };
+        let attributes = feature["CityObjects"][object_id]["attributes"].as_object_mut().expect("BuildingPart attributes");
+        for index in 0..101 { attributes.insert(format!("unlisted_{index:03}"), serde_json::json!(index)); }
+        if object_id == "building-one" {
+            attributes.insert("event_datetime".to_string(), serde_json::json!("2024-01-02T03:04:05+02:30"));
+        }
+        feature.to_string()
+    });
+    let dataset = write_ndjson_dataset(
+        "cityjsonseq-attribute-fallback",
+        metadata,
+        &synthetic_features,
+    );
+    let manifest = write_cityjsonseq_attribute_bundle("cityjsonseq-attribute-fallback-bundle");
+    (dataset, manifest)
+}
+
+fn read_schema_cityjsonseq_attributes(
+    output_dir: &Path,
+) -> std::collections::BTreeMap<String, serde_json::Map<String, Value>> {
+    let mut streams = Vec::new();
+    collect_paths_with_suffix(&output_dir.join("t"), ".city.jsonl", &mut streams);
+    assert!(
+        !streams.is_empty(),
+        "expected schema-driven CityJSONSeq output"
+    );
+    assert!(
+        streams.len() >= 2,
+        "widely separated features should produce multiple tiles"
+    );
+    let mut attributes_by_id = std::collections::BTreeMap::new();
+    for stream in streams {
+        for line in fs::read_to_string(stream)
+            .expect("read schema-driven CityJSONSeq")
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+        {
+            let value: Value = serde_json::from_str(line).expect("parse CityJSONSeq item");
+            if value["type"] != "CityJSONFeature" {
+                continue;
+            }
+            let Some(objects) = value["CityObjects"].as_object() else {
+                continue;
+            };
+            for (id, object) in objects {
+                if let Some(attributes) = object["attributes"].as_object() {
+                    attributes_by_id.insert(id.clone(), attributes.clone());
+                }
+            }
+        }
+    }
+    attributes_by_id
+}
+
+fn assert_schema_cityjsonseq_attributes(
+    attributes: &std::collections::BTreeMap<String, serde_json::Map<String, Value>>,
+) {
+    assert_eq!(
+        attributes["building-one"]["mixed"], "12.0",
+        "invalid data must preserve the field's original values"
+    );
+    assert_eq!(attributes["building-two"]["mixed"], "not-a-number");
+    assert_eq!(attributes["building-one"]["required"], "inherited-one");
+    assert_eq!(
+        attributes["building-two"]["required"], "child-value",
+        "child values take precedence over inheritance"
+    );
+    assert_eq!(attributes["building-one"]["rounded"], 1.2);
+    assert_eq!(attributes["building-two"]["rounded"], 1.8);
+    assert_eq!(
+        attributes["building-one"]["large_as_float"],
+        9_007_199_254_740_993_u64
+    );
+    assert_eq!(attributes["building-two"]["large_as_float"], 2);
+    assert_eq!(
+        attributes["building-one"]["exact_float"].as_f64(),
+        Some(18_014_398_509_481_984_f64)
+    );
+    assert_eq!(
+        attributes["building-one"]["category_float"].as_f64(),
+        Some(1.0)
+    );
+    assert_eq!(attributes["building-two"]["category_bool"], true);
+    assert_eq!(
+        attributes["building-one"]["array_value"],
+        serde_json::json!([1, null, 3])
+    );
+    assert_eq!(
+        attributes["building-two"]["array_value"], "[1,2]",
+        "JSON-looking text is not decoded as an array"
+    );
+    assert_eq!(attributes["building-one"]["event_date"], "2024-02-31");
+    assert_eq!(
+        attributes["building-one"]["event_datetime"],
+        "2024-01-02T03:04:05+02:30"
+    );
+}
+
+fn assert_schema_cityjsonseq_diagnostics(output: &Output) {
+    let diagnostics = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for category in ["invalid_temporal", "nullable_absent", "null_item"] {
+        assert!(
+            diagnostics.contains(category),
+            "expected {category} diagnostic, got:\n{diagnostics}"
+        );
+    }
+    assert!(
+        !diagnostics.contains("unlisted_category"),
+        "normalized categories should match, got:\n{diagnostics}"
+    );
+}
+
+#[test]
+fn format_cityjsonseq_writes_feature_stream_tiles_matching_debug_shape() {
+    let metadata = read_fixture("resources/data/3dbag_x00.city.json");
+    let feature = read_fixture("resources/data/3dbag_feature_x71.city.jsonl");
+    let dataset = write_ndjson_dataset("format-cityjsonseq", &metadata, &[feature]);
+    let output_dir = unique_test_dir("format-cityjsonseq-output");
+    assert_cityjsonseq_debug_output(&dataset, &output_dir);
+
+    let (schema_dataset, manifest) = schema_cityjsonseq_dataset(&metadata);
+    let schema_output = unique_test_dir("cityjsonseq-attribute-fallback-output");
+    let output = run_tyler_with_rust_log(
+        &schema_dataset,
+        &schema_output,
+        "warn",
+        &[
+            "--format",
+            "cityjsonseq",
+            "--object-type",
+            "BuildingPart",
+            "--include-parent-attributes",
+            "--attribute-specification",
+            manifest.to_str().expect("manifest path"),
+            "--verbose",
+            "--qtree-capacity",
+            "1",
+        ],
+    );
+    assert_success(&output, "CityJSONSeq attribute fallback run");
+    assert_schema_cityjsonseq_attributes(&read_schema_cityjsonseq_attributes(&schema_output));
+    assert_schema_cityjsonseq_diagnostics(&output);
 }
 
 #[test]
@@ -814,8 +1091,161 @@ fn debug_3dtiles_tileset_only_skips_glb_conversion() {
     }
 }
 
+fn assert_tileset_attribute_schema(output_dir: &Path, tileset: &Value, label: &str) {
+    let uri = first_content_uri(&tileset["root"]).expect("explicit tileset content URI");
+    let glb_path = output_dir.join(uri);
+    assert_full_tile_file_names(
+        &output_dir.join("t"),
+        std::slice::from_ref(&glb_path),
+        label,
+    );
+    assert!(output_dir
+        .join(format!("tileset_unpruned{label}.json"))
+        .is_file());
+    assert_eq!(
+        glb_path
+            .strip_prefix(output_dir)
+            .expect("GLB path under output directory")
+            .to_string_lossy()
+            .replace('\\', "/"),
+        uri
+    );
+    let bytes = fs::read(glb_path).expect("read glb");
+    let glb = read_glb_json(&bytes);
+    let properties = glb["extensions"]["EXT_structural_metadata"]["schema"]["classes"]
+        ["test_building"]["properties"]
+        .as_object()
+        .expect("structural metadata schema should exist");
+    assert_eq!(properties.len(), 5);
+    assert_eq!(properties["as_text"]["type"].as_str(), Some("STRING"));
+    assert_eq!(properties["as_bool"]["type"].as_str(), Some("SCALAR"));
+    assert_eq!(
+        properties["as_bool"]["componentType"].as_str(),
+        Some("INT8")
+    );
+    assert_eq!(
+        properties["as_bool"]["extras"]["encoding"],
+        "boolean-integer"
+    );
+    assert_eq!(
+        properties["as_int"]["componentType"].as_str(),
+        Some("INT32")
+    );
+    assert_eq!(
+        properties["as_float"]["componentType"].as_str(),
+        Some("FLOAT32")
+    );
+    assert_eq!(properties["collision"]["type"].as_str(), Some("STRING"));
+    assert_eq!(properties["collision"]["noData"], "null");
+    assert_eq!(properties["collision"]["extras"]["encoding"], "json");
+    assert!(!properties.contains_key("ignored"));
+    assert_boolean_integer_values(&bytes, &glb);
+}
+
+fn assert_boolean_integer_values(bytes: &[u8], glb: &Value) {
+    let json_chunk_length = usize::try_from(u32::from_le_bytes(
+        bytes[12..16].try_into().expect("JSON length"),
+    ))
+    .expect("JSON chunk length fits usize");
+    let bin_chunk_header = 20 + json_chunk_length;
+    assert_eq!(&bytes[bin_chunk_header + 4..bin_chunk_header + 8], b"BIN\0");
+    let binary = &bytes[bin_chunk_header + 8..];
+    let bool_values_view = usize::try_from(
+        glb["extensions"]["EXT_structural_metadata"]["propertyTables"][0]["properties"]["as_bool"]
+            ["values"]
+            .as_u64()
+            .expect("boolean-integer buffer view"),
+    )
+    .expect("buffer view index fits usize");
+    let bool_view = &glb["bufferViews"][bool_values_view];
+    let bool_offset = usize::try_from(bool_view["byteOffset"].as_u64().unwrap_or(0))
+        .expect("buffer offset fits usize");
+    let bool_length = usize::try_from(
+        bool_view["byteLength"]
+            .as_u64()
+            .expect("boolean byte length"),
+    )
+    .expect("buffer length fits usize");
+    let end = bool_offset
+        .checked_add(bool_length)
+        .expect("boolean buffer range does not overflow");
+    let mut values = binary
+        .get(bool_offset..end)
+        .expect("boolean values buffer range")
+        .to_vec();
+    values.sort_unstable();
+    assert_eq!(
+        values,
+        [0, 1],
+        "boolean-integer encoding should emit 0 and 1"
+    );
+}
+
+fn assert_attribute_specification_preflight(
+    dataset: &Path,
+    output_dir: &Path,
+    manifest: &Path,
+    previous: &[(PathBuf, Vec<u8>)],
+) {
+    let conflict = run_tyler(
+        dataset,
+        output_dir,
+        &[
+            "--attribute-specification",
+            manifest.to_str().expect("manifest path"),
+            "--attribute-tileset",
+            "2.2",
+            "--3dtiles-metadata-class",
+            "citymodel",
+            "--output-suffix",
+            "class-conflict",
+        ],
+    );
+    assert!(
+        !conflict.status.success(),
+        "conflicting metadata class must fail"
+    );
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains("conflict"));
+    for (path, bytes) in previous {
+        assert_eq!(
+            fs::read(path).expect("existing export remains readable"),
+            *bytes
+        );
+    }
+    let malformed_manifest = manifest
+        .parent()
+        .expect("bundle parent")
+        .join("bad-manifest.json");
+    fs::write(&malformed_manifest, r#"{"contractVersion":"2.0","semantic":"semantic.json","projections":{"cityjson":"cityjson.json","gpkg":"gpkg.json","ogc3dtiles":"tiles.json"}}"#)
+        .expect("write malformed manifest");
+    let malformed = run_tyler(
+        dataset,
+        output_dir,
+        &[
+            "--attribute-specification",
+            malformed_manifest.to_str().expect("manifest path"),
+            "--attribute-tileset",
+            "2.2",
+            "--output-suffix",
+            "bad-manifest",
+        ],
+    );
+    assert!(
+        !malformed.status.success(),
+        "unsupported manifest contract must fail"
+    );
+    assert!(String::from_utf8_lossy(&malformed.stderr).contains("contract version"));
+    assert!(!output_dir.join("tileset-bad-manifest.json").exists());
+    let legacy = run_tyler(dataset, output_dir, &["--object-attributes", "name:string"]);
+    assert!(
+        !legacy.status.success(),
+        "removed --object-attributes flag must be rejected"
+    );
+    assert!(String::from_utf8_lossy(&legacy.stderr).contains("unexpected argument"));
+}
+
 #[test]
-fn object_attributes_filter_and_type_glb_metadata_schema() {
+fn manifest_attribute_specification_controls_glb_metadata_schema() {
     let metadata = read_fixture("resources/data/3dbag_x00.city.json");
     let feature = serde_json::json!({
         "type": "CityJSONFeature",
@@ -832,6 +1262,7 @@ fn object_attributes_filter_and_type_glb_metadata_schema() {
                     "as_bool": "true",
                     "as_int": 9.0,
                     "as_float": 3,
+                    "collision": 1.000_000_01,
                     "ignored": "drop-me"
                 },
                 "geometry": [{
@@ -839,6 +1270,11 @@ fn object_attributes_filter_and_type_glb_metadata_schema() {
                     "lod": "1",
                     "boundaries": [[[0, 1, 2], [0, 2, 3]]]
                 }]
+            },
+            "building-missing-collision": {
+                "type":"Building",
+                "attributes":{"as_text":"second", "as_bool":false, "as_int":10, "as_float":4},
+                "geometry":[{"type":"MultiSurface","lod":"1","boundaries":[[[0,1,2],[0,2,3]]]}]
             }
         },
         "vertices": [
@@ -849,8 +1285,9 @@ fn object_attributes_filter_and_type_glb_metadata_schema() {
         ]
     })
     .to_string();
-    let dataset = write_ndjson_dataset("object-attributes", &metadata, &[feature]);
-    let output_dir = unique_test_dir("object-attributes-output");
+    let dataset = write_ndjson_dataset("attribute-specification", &metadata, &[feature]);
+    let output_dir = unique_test_dir("attribute-specification-output");
+    let manifest = write_attribute_bundle("attribute-specification-bundle");
 
     let mut previous = Vec::new();
     for label in ["", "-lod2.2", "-LoD_3-v1"] {
@@ -860,8 +1297,10 @@ fn object_attributes_filter_and_type_glb_metadata_schema() {
             &[
                 "--object-type",
                 "Building",
-                "--object-attributes",
-                "as_text:string,as_bool:bool,as_int:int,as_float:float",
+                "--attribute-specification",
+                manifest.to_str().expect("manifest path"),
+                "--attribute-tileset",
+                "2.2",
             ]
             .into_iter()
             .chain(suffix_args(label))
@@ -870,46 +1309,10 @@ fn object_attributes_filter_and_type_glb_metadata_schema() {
         assert_success(&output, "object attributes run");
 
         let tileset = read_json(&output_dir.join(format!("tileset{label}.json")));
-        let glb_path = output_dir.join(first_content_uri(&tileset["root"]).expect("content URI"));
-        assert_full_tile_file_names(
-            &output_dir.join("t"),
-            std::slice::from_ref(&glb_path),
-            label,
-        );
-        assert!(output_dir
-            .join(format!("tileset_unpruned{label}.json"))
-            .is_file());
-        let uri = first_content_uri(&tileset["root"]).expect("explicit tileset content URI");
-        let relative_path = glb_path
-            .strip_prefix(&output_dir)
-            .expect("GLB path under output directory")
-            .to_string_lossy()
-            .replace('\\', "/");
-        assert_eq!(uri, relative_path);
-        let glb_json = read_glb_json(&fs::read(glb_path).expect("read glb"));
-        let properties = glb_json["extensions"]["EXT_structural_metadata"]["schema"]["classes"]
-            ["citymodel"]["properties"]
-            .as_object()
-            .expect("structural metadata schema should exist");
-
-        assert_eq!(properties.len(), 4);
-        assert_eq!(properties["as_text"]["type"].as_str(), Some("STRING"));
-        assert_eq!(properties["as_bool"]["type"].as_str(), Some("SCALAR"));
-        assert_eq!(
-            properties["as_bool"]["componentType"].as_str(),
-            Some("INT8")
-        );
-        assert_eq!(
-            properties["as_int"]["componentType"].as_str(),
-            Some("INT32")
-        );
-        assert_eq!(
-            properties["as_float"]["componentType"].as_str(),
-            Some("FLOAT32")
-        );
-        assert!(!properties.contains_key("ignored"));
+        assert_tileset_attribute_schema(&output_dir, &tileset, label);
         assert_published_files_unchanged(&output_dir, &mut previous);
     }
+    assert_attribute_specification_preflight(&dataset, &output_dir, &manifest, &previous);
 }
 
 #[test]

@@ -217,14 +217,6 @@ struct GeographicBounds {
     north: f64,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ObjectAttributeType {
-    String,
-    Bool,
-    Int,
-    Float,
-}
-
 fn build_glb_export_options(
     cli: &crate::cli::Cli,
     geometry_placement: cityjson_convert::GeometryPlacement,
@@ -270,7 +262,10 @@ fn build_glb_export_options(
 
     cityjson_convert::ExportOptions {
         native_glb_color: "#FFC0CB".to_string(),
-        metadata_class_name: cli.cesium3dtiles_metadata_class.clone(),
+        metadata_class_name: cli
+            .cesium3dtiles_metadata_class
+            .clone()
+            .unwrap_or_else(|| "citymodel".to_string()),
         feature_type_colors,
         geometry_placement,
         clip_bbox,
@@ -278,6 +273,9 @@ fn build_glb_export_options(
         smooth_normals: cli.smooth_normals,
         quantize_geometry: true,
         meshopt_compression: true,
+        attribute_specification: None,
+        attribute_decisions: None,
+        attribute_tileset: None,
     }
 }
 
@@ -300,6 +298,9 @@ fn build_gpkg_export_options(cli: &crate::cli::Cli) -> cityjson_convert::GpkgExp
         include_hierarchy: cli.gpkg_include_hierarchy,
         include_metadata: false,
         split_lod: cli.gpkg_split_lod,
+        attribute_projection: None,
+        attribute_specification: None,
+        attribute_decisions: None,
     }
 }
 
@@ -417,38 +418,6 @@ fn build_feature_filter(
             })
             .collect(),
     }
-}
-
-fn build_object_attribute_types(
-    cli: &crate::cli::Cli,
-) -> Result<BTreeMap<String, ObjectAttributeType>, Box<dyn std::error::Error>> {
-    let mut attribute_types = BTreeMap::new();
-    let Some(mappings) = cli.object_attributes.as_ref() else {
-        return Ok(attribute_types);
-    };
-
-    for mapping in mappings {
-        let (name, value_type) = mapping
-            .split_once(':')
-            .ok_or_else(|| format!("invalid object attribute mapping {mapping:?}"))?;
-        if name.is_empty() {
-            return Err(format!("object attribute name cannot be empty in {mapping:?}").into());
-        }
-        let value_type = match value_type {
-            "string" => ObjectAttributeType::String,
-            "bool" => ObjectAttributeType::Bool,
-            "int" => ObjectAttributeType::Int,
-            "float" => ObjectAttributeType::Float,
-            _ => {
-                return Err(
-                    format!("invalid object attribute type {value_type:?} in {mapping:?}").into(),
-                )
-            }
-        };
-        attribute_types.insert(name.to_string(), value_type);
-    }
-
-    Ok(attribute_types)
 }
 
 fn should_dump_debug_data(cli: &crate::cli::Cli) -> bool {
@@ -835,28 +804,8 @@ fn deduplicate_feature_ids_by_reference(
     features: &[parser::Feature],
     feature_ids: &[usize],
 ) -> Vec<usize> {
-    let mut retained_by_source_id = BTreeMap::<String, usize>::new();
-
-    for feature_id in feature_ids {
-        let key = feature_reference_public_id(&features[*feature_id].reference);
-        match retained_by_source_id.entry(key) {
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert(*feature_id);
-            }
-            std::collections::btree_map::Entry::Occupied(mut entry) => {
-                let retained = *entry.get();
-                if feature_reference_precedes(
-                    &features[*feature_id].reference,
-                    &features[retained].reference,
-                ) {
-                    entry.insert(*feature_id);
-                }
-            }
-        }
-    }
-
-    let mut retained = retained_by_source_id.into_values().collect::<Vec<_>>();
-    retained.sort_unstable();
+    let mut retained = feature_ids.to_vec();
+    canonicalize_feature_ids(features, &mut retained);
     if retained.len() != feature_ids.len() {
         debug!(
             "Deduplicated tile feature list from {} to {} source feature IDs",
@@ -867,19 +816,32 @@ fn deduplicate_feature_ids_by_reference(
     retained
 }
 
-fn feature_reference_public_id(reference: &parser::FeatureReference) -> String {
+fn canonicalize_feature_ids(features: &[parser::Feature], feature_ids: &mut Vec<usize>) {
+    feature_ids.sort_unstable_by(|lhs, rhs| {
+        feature_reference_order(&features[*lhs].reference, &features[*rhs].reference)
+    });
+    feature_ids.dedup_by(|lhs, rhs| {
+        feature_reference_model_id(&features[*lhs].reference)
+            == feature_reference_model_id(&features[*rhs].reference)
+    });
+    feature_ids.sort_unstable();
+}
+
+fn feature_reference_model_id(reference: &parser::FeatureReference) -> &str {
     match reference {
-        parser::FeatureReference::CjIndexRef(package) => package.model_id.clone(),
+        parser::FeatureReference::CjIndexRef(package) => &package.model_id,
     }
 }
 
-fn feature_reference_precedes(
+fn feature_reference_order(
     lhs: &parser::FeatureReference,
     rhs: &parser::FeatureReference,
-) -> bool {
+) -> std::cmp::Ordering {
     match (lhs, rhs) {
         (parser::FeatureReference::CjIndexRef(lhs), parser::FeatureReference::CjIndexRef(rhs)) => {
-            lhs.record_id < rhs.record_id
+            lhs.model_id
+                .cmp(&rhs.model_id)
+                .then_with(|| lhs.record_id.cmp(&rhs.record_id))
         }
     }
 }
@@ -887,14 +849,12 @@ fn feature_reference_precedes(
 fn build_tile_model_from_feature_ids(
     world: &parser::World,
     feature_ids: &[usize],
-    object_attribute_types: &BTreeMap<String, ObjectAttributeType>,
     include_parent_attributes: bool,
 ) -> Result<cityjson_lib::CityModel, Box<dyn std::error::Error>> {
     let deduplicated_feature_ids = deduplicate_tile_feature_ids(world, feature_ids);
     let models = prepare_tile_feature_models(
         world,
         &deduplicated_feature_ids,
-        object_attribute_types,
         include_parent_attributes,
         false,
     )?;
@@ -918,13 +878,12 @@ fn build_tile_model(
     qtree_node: &spatial_structs::QuadTree,
 ) -> Result<cityjson_lib::CityModel, Box<dyn std::error::Error>> {
     let feature_ids = collect_tile_feature_ids(world, qtree_node);
-    build_tile_model_from_feature_ids(world, &feature_ids, &BTreeMap::new(), false)
+    build_tile_model_from_feature_ids(world, &feature_ids, false)
 }
 
 fn build_tile_debug_cityjsonseq(
     world: &parser::World,
     feature_ids: &[usize],
-    object_attribute_types: &BTreeMap<String, ObjectAttributeType>,
     include_parent_attributes: bool,
     cityjson_colors: &BTreeMap<String, RGB>,
 ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
@@ -932,7 +891,6 @@ fn build_tile_debug_cityjsonseq(
     let models = prepare_tile_feature_models(
         world,
         &deduplicated_feature_ids,
-        object_attribute_types,
         include_parent_attributes,
         true,
     )?;
@@ -945,7 +903,7 @@ fn build_tile_debug_cityjsonseq(
     cityjson_convert::write_cityjsonseq(
         &mut feature_output,
         &base_root,
-        &models,
+        &mut models,
         &cityjson_convert::CityJsonSeqExportOptions::default(),
     )?;
     Ok(feature_output)
@@ -954,14 +912,12 @@ fn build_tile_debug_cityjsonseq(
 fn build_tile_cityjsonseq_models(
     world: &parser::World,
     feature_ids: &[usize],
-    object_attribute_types: &BTreeMap<String, ObjectAttributeType>,
     include_parent_attributes: bool,
 ) -> Result<Vec<cityjson_lib::CityModel>, Box<dyn std::error::Error>> {
     let deduplicated_feature_ids = deduplicate_tile_feature_ids(world, feature_ids);
     prepare_tile_feature_models(
         world,
         &deduplicated_feature_ids,
-        object_attribute_types,
         include_parent_attributes,
         true,
     )
@@ -970,7 +926,6 @@ fn build_tile_cityjsonseq_models(
 fn prepare_tile_feature_models(
     world: &parser::World,
     feature_ids: &[usize],
-    object_attribute_types: &BTreeMap<String, ObjectAttributeType>,
     include_parent_attributes: bool,
     cleanup_features: bool,
 ) -> Result<Vec<cityjson_lib::CityModel>, Box<dyn std::error::Error>> {
@@ -984,7 +939,6 @@ fn prepare_tile_feature_models(
                 feature_id,
                 world.cityobject_types.as_ref(),
                 &world.feature_filter,
-                object_attribute_types,
                 include_parent_attributes,
                 cleanup_features,
             ) {
@@ -996,12 +950,84 @@ fn prepare_tile_feature_models(
         .collect()
 }
 
+fn scan_attribute_decisions(
+    world: &parser::World,
+    export_jobs: &mut [TileExportJob],
+    specification: &cityjson_convert::attributes::AttributeSpecification,
+    format: cityjson_convert::attributes::AttributeFormat,
+    tileset_lod: Option<&str>,
+    options: AttributeScanOptions,
+) -> Result<cityjson_convert::attributes::AttributeDecisions, Box<dyn std::error::Error>> {
+    let mut decisions = cityjson_convert::attributes::AttributeDecisions::default();
+    for job in export_jobs {
+        canonicalize_feature_ids(&world.features, &mut job.feature_ids);
+        for ids in job.feature_ids.chunks(64) {
+            let models = prepare_tile_feature_models(
+                world,
+                ids,
+                options.feature.include_parent_attributes,
+                options.feature.cleanup_features,
+            )?;
+            for model in &models {
+                decisions.observe_with_gpkg_options(
+                    specification,
+                    model,
+                    format,
+                    tileset_lod,
+                    options.geopackage.split_lod,
+                    options.geopackage.include_semantics,
+                )?;
+            }
+        }
+    }
+    decisions.finalize(specification, format, tileset_lod)?;
+    Ok(decisions)
+}
+
+#[derive(Clone, Copy)]
+struct AttributeScanOptions {
+    feature: FeatureScanOptions,
+    geopackage: GpkgScanOptions,
+}
+
+#[derive(Clone, Copy)]
+struct FeatureScanOptions {
+    include_parent_attributes: bool,
+    cleanup_features: bool,
+}
+
+#[derive(Clone, Copy)]
+struct GpkgScanOptions {
+    split_lod: bool,
+    include_semantics: bool,
+}
+
+fn report_attribute_diagnostics(
+    decisions: &cityjson_convert::attributes::AttributeDecisions,
+    verbose: bool,
+) {
+    for ((format, location, path, category), count) in decisions.diagnostics() {
+        warn!("attribute {category}: {format}/{location}/{path} ({count})");
+    }
+    if !verbose {
+        return;
+    }
+    for detail in decisions.details() {
+        warn!(
+            "attribute diagnostic: {} {} {} {} feature={}",
+            detail.format, detail.location, detail.path, detail.category, detail.feature_id
+        );
+    }
+    if decisions.details_truncated() {
+        warn!("attribute diagnostic detail limit reached (100)");
+    }
+}
+
 fn prepare_feature_model(
     model: cityjson_lib::CityModel,
     _feature_id: usize,
     _cityobject_types: Option<&Vec<parser::CityObjectType>>,
     feature_filter: &cityjson_index::PackageFilter,
-    object_attribute_types: &BTreeMap<String, ObjectAttributeType>,
     include_parent_attributes: bool,
     cleanup_feature: bool,
 ) -> Result<Option<cityjson_lib::CityModel>, Box<dyn std::error::Error>> {
@@ -1009,16 +1035,12 @@ fn prepare_feature_model(
     if include_parent_attributes {
         inherit_parent_attributes(&mut model)?;
     }
-    if !object_attribute_types.is_empty() {
-        apply_object_attribute_types(&mut model, object_attribute_types)?;
-    }
     let filtered = feature_filter.apply(&model)?;
     let Some(filtered_model) = filtered.model else {
         return Ok(None);
     };
     model = filtered_model;
-    let remove_empty_geometry =
-        cleanup_feature || include_parent_attributes || !object_attribute_types.is_empty();
+    let remove_empty_geometry = cleanup_feature || include_parent_attributes;
     let model = if remove_empty_geometry {
         remove_empty_geometry_cityobjects(&model)?
     } else {
@@ -1242,104 +1264,6 @@ fn filter_cityobject_types(
     )
 }
 
-fn apply_object_attribute_types(
-    model: &mut cityjson_lib::CityModel,
-    object_attribute_types: &BTreeMap<String, ObjectAttributeType>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let handles = model.cityobjects().ids().collect::<Vec<_>>();
-    for handle in handles {
-        let Some(cityobject) = model.cityobjects_mut().get_mut(handle) else {
-            return Err(format!(
-                "missing CityObject handle {handle} during object attribute remapping"
-            )
-            .into());
-        };
-        let remapped = object_attribute_types
-            .iter()
-            .filter_map(|(name, attribute_type)| {
-                cityobject
-                    .attributes()
-                    .and_then(|attributes| attributes.get(name))
-                    .and_then(|value| coerce_object_attribute_value(value, *attribute_type))
-                    .map(|value| (name.clone(), value))
-            })
-            .collect::<Vec<_>>();
-        let attributes = cityobject.attributes_mut();
-        attributes.clear();
-        for (name, value) in remapped {
-            attributes.insert(name, value);
-        }
-    }
-
-    Ok(())
-}
-
-fn coerce_object_attribute_value(
-    value: &cityjson_lib::cityjson_types::v2_0::OwnedAttributeValue,
-    attribute_type: ObjectAttributeType,
-) -> Option<cityjson_lib::cityjson_types::v2_0::OwnedAttributeValue> {
-    use cityjson_lib::cityjson_types::v2_0::OwnedAttributeValue as AttributeValue;
-
-    match attribute_type {
-        ObjectAttributeType::String => match value {
-            AttributeValue::Bool(value) => Some(AttributeValue::String(value.to_string())),
-            AttributeValue::Unsigned(value) => Some(AttributeValue::String(value.to_string())),
-            AttributeValue::Integer(value) => Some(AttributeValue::String(value.to_string())),
-            AttributeValue::Float(value) if value.is_finite() => {
-                Some(AttributeValue::String(value.to_string()))
-            }
-            AttributeValue::String(value) => Some(AttributeValue::String(value.clone())),
-            _ => None,
-        },
-        ObjectAttributeType::Bool => match value {
-            AttributeValue::Bool(value) => Some(AttributeValue::Bool(*value)),
-            AttributeValue::Unsigned(value) => Some(AttributeValue::Bool(*value != 0)),
-            AttributeValue::Integer(value) => Some(AttributeValue::Bool(*value != 0)),
-            AttributeValue::Float(value) if value.is_finite() => {
-                Some(AttributeValue::Bool(*value != 0.0))
-            }
-            AttributeValue::String(value) => parse_bool_attribute(value).map(AttributeValue::Bool),
-            _ => None,
-        },
-        ObjectAttributeType::Int => match value {
-            AttributeValue::Bool(value) => Some(AttributeValue::Integer(i64::from(*value))),
-            AttributeValue::Unsigned(value) => {
-                i64::try_from(*value).ok().map(AttributeValue::Integer)
-            }
-            AttributeValue::Integer(value) => Some(AttributeValue::Integer(*value)),
-            AttributeValue::Float(value) if value.is_finite() =>
-            {
-                #[allow(clippy::cast_possible_truncation)]
-                Some(AttributeValue::Integer(*value as i64))
-            }
-            AttributeValue::String(value) => value.parse::<i64>().ok().map(AttributeValue::Integer),
-            _ => None,
-        },
-        ObjectAttributeType::Float => match value {
-            AttributeValue::Bool(value) => Some(AttributeValue::Float(f64::from(u8::from(*value)))),
-            AttributeValue::Unsigned(value) => Some(AttributeValue::Float(*value as f64)),
-            AttributeValue::Integer(value) => Some(AttributeValue::Float(*value as f64)),
-            AttributeValue::Float(value) if value.is_finite() => {
-                Some(AttributeValue::Float(*value))
-            }
-            AttributeValue::String(value) => value
-                .parse::<f64>()
-                .ok()
-                .filter(|value| value.is_finite())
-                .map(AttributeValue::Float),
-            _ => None,
-        },
-    }
-}
-
-fn parse_bool_attribute(value: &str) -> Option<bool> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "true" | "1" | "yes" => Some(true),
-        "false" | "0" | "no" => Some(false),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 fn prune_lod_geometries(
     model: &mut cityjson_lib::CityModel,
@@ -1450,11 +1374,12 @@ struct TileWriteContext<'a> {
     source_crs: String,
     world: &'a parser::World,
     quadtree: &'a spatial_structs::QuadTree,
-    object_attribute_types: BTreeMap<String, ObjectAttributeType>,
     include_parent_attributes: bool,
     cityjson_colors: BTreeMap<String, RGB>,
     tsv_export_options: cityjson_convert::TsvExportOptions,
     gpkg_export_options: cityjson_convert::GpkgExportOptions,
+    attribute_specification: Option<&'a cityjson_convert::attributes::AttributeSpecification>,
+    attribute_decisions: Option<&'a cityjson_convert::attributes::AttributeDecisions>,
 }
 
 struct Cesium3dTilesPreparedOutput {
@@ -1551,7 +1476,7 @@ trait OutputFormatBackend: Sync {
     fn write_tile(
         &self,
         job: &TileExportJob,
-        model: &cityjson_lib::CityModel,
+        model: &mut cityjson_lib::CityModel,
         context: &TileWriteContext<'_>,
     ) -> Result<(), Box<dyn std::error::Error>>;
 
@@ -1679,7 +1604,7 @@ impl OutputFormatBackend for Cesium3dTilesBackend {
     fn write_tile(
         &self,
         job: &TileExportJob,
-        model: &cityjson_lib::CityModel,
+        model: &mut cityjson_lib::CityModel,
         context: &TileWriteContext<'_>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let content_tile_id = TileId::from(&job.content_tile_coord);
@@ -1842,7 +1767,7 @@ impl OutputFormatBackend for ObjBackend {
     fn write_tile(
         &self,
         job: &TileExportJob,
-        model: &cityjson_lib::CityModel,
+        model: &mut cityjson_lib::CityModel,
         context: &TileWriteContext<'_>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let output_file = tile_file_path(
@@ -1905,7 +1830,7 @@ impl OutputFormatBackend for CityjsonBackend {
     fn write_tile(
         &self,
         job: &TileExportJob,
-        model: &cityjson_lib::CityModel,
+        model: &mut cityjson_lib::CityModel,
         context: &TileWriteContext<'_>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let output_file = tile_file_path(
@@ -1914,12 +1839,19 @@ impl OutputFormatBackend for CityjsonBackend {
             "city.json",
             context.paths,
         );
-        let mut model = model.clone();
-        apply_cityobject_colors(&mut model, &context.cityjson_colors)?;
+        apply_cityobject_colors(model, &context.cityjson_colors)?;
         cityjson_convert::convert_to_cityjson(
-            &model,
+            model,
             &output_file,
-            &cityjson_convert::JsonExportOptions::default(),
+            &cityjson_convert::JsonExportOptions {
+                attribute_specification: context
+                    .attribute_specification
+                    .map(|spec| std::sync::Arc::new(spec.clone())),
+                attribute_decisions: context
+                    .attribute_decisions
+                    .map(|decisions| std::sync::Arc::new(decisions.clone())),
+                ..cityjson_convert::JsonExportOptions::default()
+            },
         )?;
         Ok(())
     }
@@ -1977,7 +1909,7 @@ impl OutputFormatBackend for CityjsonseqBackend {
     fn write_tile(
         &self,
         job: &TileExportJob,
-        _model: &cityjson_lib::CityModel,
+        _model: &mut cityjson_lib::CityModel,
         context: &TileWriteContext<'_>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let output_file = tile_file_path(
@@ -1989,7 +1921,6 @@ impl OutputFormatBackend for CityjsonseqBackend {
         let mut models = build_tile_cityjsonseq_models(
             context.world,
             &job.feature_ids,
-            &context.object_attribute_types,
             context.include_parent_attributes,
         )?;
         if models.is_empty() {
@@ -2001,9 +1932,17 @@ impl OutputFormatBackend for CityjsonseqBackend {
         let base_root = cityjson_lib::json::from_slice(&context.world.feature_base_document)?;
         cityjson_convert::convert_to_cityjsonseq(
             &base_root,
-            &models,
+            &mut models,
             &output_file,
-            &cityjson_convert::CityJsonSeqExportOptions::default(),
+            &cityjson_convert::CityJsonSeqExportOptions {
+                attribute_specification: context
+                    .attribute_specification
+                    .map(|spec| std::sync::Arc::new(spec.clone())),
+                attribute_decisions: context
+                    .attribute_decisions
+                    .map(|decisions| std::sync::Arc::new(decisions.clone())),
+                ..cityjson_convert::CityJsonSeqExportOptions::default()
+            },
         )?;
         Ok(())
     }
@@ -2059,7 +1998,7 @@ impl OutputFormatBackend for TsvBackend {
     fn write_tile(
         &self,
         job: &TileExportJob,
-        model: &cityjson_lib::CityModel,
+        model: &mut cityjson_lib::CityModel,
         context: &TileWriteContext<'_>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let output_dir = tile_directory_path(context.output_tiles_dir, &job.content_tile_coord);
@@ -2150,7 +2089,7 @@ impl OutputFormatBackend for GpkgBackend {
     fn write_tile(
         &self,
         job: &TileExportJob,
-        model: &cityjson_lib::CityModel,
+        model: &mut cityjson_lib::CityModel,
         context: &TileWriteContext<'_>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let output_file = tile_file_path(
@@ -2161,6 +2100,14 @@ impl OutputFormatBackend for GpkgBackend {
         );
         let mut options = context.gpkg_export_options.clone();
         options.include_metadata = false;
+        if let Some(specification) = context.attribute_specification {
+            specification.prepare_cityobjects(
+                model,
+                cityjson_convert::attributes::AttributeFormat::Gpkg,
+                None,
+                context.attribute_decisions,
+            )?;
+        }
         cityjson_convert::convert_to_gpkg(model, &output_file, &options)?;
         Ok(())
     }
@@ -2312,6 +2259,47 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     cli.validate_parameter_combinations(&[cli.format])?;
     debug!("{:?}", cli);
     info!("tyler version: {}", clap::crate_version!());
+    let attribute_specification = cli
+        .attribute_specification
+        .as_ref()
+        .map(cityjson_convert::attributes::AttributeSpecification::load)
+        .transpose()?;
+    if cli.attribute_tileset.is_some()
+        && (attribute_specification.is_none() || cli.format != OutputFormatKind::Cesium3dTiles)
+    {
+        return Err(
+            "--attribute-tileset requires --attribute-specification with 3D Tiles output".into(),
+        );
+    }
+    let selected_tiles_class = if cli.format == OutputFormatKind::Cesium3dTiles
+        && attribute_specification.is_some()
+    {
+        let lod = cli.attribute_tileset.as_deref().ok_or_else(|| {
+            String::from(
+                "--attribute-tileset is required with --attribute-specification for 3D Tiles",
+            )
+        })?;
+        let selected_class = attribute_specification
+            .as_ref()
+            .expect("checked above")
+            .tiles_class(lod)?;
+        if cli
+            .cesium3dtiles_metadata_class
+            .as_deref()
+            .is_some_and(|class| class != selected_class)
+        {
+            return Err(format!("--3dtiles-metadata-class conflicts with the selected Tiles projection class {selected_class:?}").into());
+        }
+        Some(selected_class.to_string())
+    } else {
+        None
+    };
+    if cli.format == OutputFormatKind::Tsv && attribute_specification.is_some() {
+        return Err("--attribute-specification is not supported with TSV output".into());
+    }
+    if cli.format == OutputFormatKind::Obj && attribute_specification.is_some() {
+        warn!("--attribute-specification is ignored for OBJ output, which exports geometry only");
+    }
     if !cli.output.is_dir() {
         fs::create_dir_all(&cli.output)?;
         info!("Created output directory {:#?}", cli.output);
@@ -2364,7 +2352,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if (cli.debug_dump_grid || should_dump_debug_data(&cli)) && !debug_data_output_path.exists() {
         fs::create_dir(&debug_data_output_path)?;
     }
-    let object_attribute_types = build_object_attribute_types(&cli)?;
     // --- end of argument parsing
 
     // Populate the World with features
@@ -2470,7 +2457,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         geometric_error_factor,
         &debug_data_output_path,
     )?;
-    let export_jobs = backend.jobs(&prepared_output);
+    let mut export_jobs = backend.jobs(&prepared_output);
+    let attribute_format = match cli.format {
+        OutputFormatKind::Cesium3dTiles => {
+            Some(cityjson_convert::attributes::AttributeFormat::Tiles)
+        }
+        OutputFormatKind::Cityjson | OutputFormatKind::Cityjsonseq => {
+            Some(cityjson_convert::attributes::AttributeFormat::CityJson)
+        }
+        OutputFormatKind::Gpkg => Some(cityjson_convert::attributes::AttributeFormat::Gpkg),
+        OutputFormatKind::Obj | OutputFormatKind::Tsv => None,
+    };
+    let attribute_decisions = match (&attribute_specification, attribute_format) {
+        (Some(specification), Some(format)) => Some(scan_attribute_decisions(
+            &world,
+            &mut export_jobs,
+            specification,
+            format,
+            cli.attribute_tileset.as_deref(),
+            AttributeScanOptions {
+                feature: FeatureScanOptions {
+                    include_parent_attributes: cli.include_parent_attributes,
+                    cleanup_features: cli.format == OutputFormatKind::Cityjsonseq,
+                },
+                geopackage: GpkgScanOptions {
+                    split_lod: cli.gpkg_split_lod,
+                    include_semantics: cli.gpkg_include_semantics,
+                },
+            },
+        )?),
+        _ => None,
+    };
 
     // Export each tile by merging its selected CityJSONFeature stream in memory.
     let path_output_tiles = cli.output.join(&cli.tiles_dir);
@@ -2497,7 +2514,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             cityjson_convert::GeometryPlacement::SourceCoordinates
         };
-        let export_options = build_glb_export_options(&cli, geometry_placement, None);
+        let mut export_options = build_glb_export_options(&cli, geometry_placement, None);
+        export_options.attribute_specification = attribute_specification
+            .as_ref()
+            .map(|spec| std::sync::Arc::new(spec.clone()));
+        export_options.attribute_decisions = attribute_decisions
+            .as_ref()
+            .map(|decisions| std::sync::Arc::new(decisions.clone()));
+        export_options
+            .attribute_tileset
+            .clone_from(&cli.attribute_tileset);
+        if let Some(class_name) = &selected_tiles_class {
+            export_options.metadata_class_name.clone_from(class_name);
+        }
+        let mut gpkg_export_options = build_gpkg_export_options(&cli);
+        if let Some(specification) = &attribute_specification {
+            gpkg_export_options.attribute_projection = Some(specification.gpkg_projection());
+            gpkg_export_options.attribute_specification =
+                Some(std::sync::Arc::new(specification.clone()));
+        }
+        gpkg_export_options.attribute_decisions = attribute_decisions
+            .as_ref()
+            .map(|decisions| std::sync::Arc::new(decisions.clone()));
         let tile_write_context = TileWriteContext {
             paths: cli.output_paths(),
             output_tiles_dir: &path_output_tiles,
@@ -2505,13 +2543,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             source_crs: prepared_output.source_crs().to_string(),
             world: &world,
             quadtree: &quadtree,
-            object_attribute_types: object_attribute_types.clone(),
             include_parent_attributes: cli.include_parent_attributes,
             cityjson_colors: build_cityjson_object_colors(&cli),
             tsv_export_options: build_tsv_export_options(&cli),
-            gpkg_export_options: build_gpkg_export_options(&cli),
+            gpkg_export_options,
+            attribute_specification: attribute_specification.as_ref(),
+            attribute_decisions: attribute_decisions.as_ref(),
         };
-        let object_attribute_types = object_attribute_types.clone();
         let tiles_len = export_jobs.len();
         let tile_outcomes_iter = export_jobs.par_iter().map(|job| {
             if job.feature_ids.is_empty() {
@@ -2521,10 +2559,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
                 return TileExportOutcome::Skipped(job.clone());
             }
-            let model = match build_tile_model_from_feature_ids(
+            let mut model = match build_tile_model_from_feature_ids(
                 &world,
                 &job.feature_ids,
-                &object_attribute_types,
                 cli.include_parent_attributes,
             ) {
                 Ok(model) => model,
@@ -2540,7 +2577,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let cityjsonseq_bytes = match build_tile_debug_cityjsonseq(
                     &world,
                     &job.feature_ids,
-                    &object_attribute_types,
                     cli.include_parent_attributes,
                     &tile_write_context.cityjson_colors,
                 ) {
@@ -2571,7 +2607,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 model.cityobjects().len(),
                 model.vertices().len()
             );
-            if let Err(error) = backend.write_tile(job, &model, &tile_write_context) {
+            if let Err(error) = backend.write_tile(job, &mut model, &tile_write_context) {
                 warn!(
                     "Tile {} conversion failed: {}",
                     job.content_tile_coord, error
@@ -2607,6 +2643,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             summary.skipped.len(),
             summary.failed.len()
         );
+        if let Some(decisions) = &attribute_decisions {
+            report_attribute_diagnostics(decisions, cli.verbose);
+        }
         backend.finalize(&cli, &quadtree, &summary, &mut prepared_output)?;
     } else {
         backend.write_manifest_only(&cli, &mut prepared_output)?;
@@ -2814,18 +2853,6 @@ mod tests {
             })
     }
 
-    fn feature_attribute_value<'a>(
-        feature: &'a Value,
-        object_id: &str,
-        key: &str,
-    ) -> Option<&'a Value> {
-        feature
-            .get("CityObjects")?
-            .get(object_id)?
-            .get("attributes")?
-            .get(key)
-    }
-
     fn retained_lods_by_object_id(
         model: &cityjson_lib::CityModel,
     ) -> BTreeMap<String, Vec<String>> {
@@ -2974,7 +3001,6 @@ mod tests {
             0,
             None,
             &cityjson_index::PackageFilter::default(),
-            &BTreeMap::new(),
             false,
             false,
         )
@@ -3017,7 +3043,6 @@ mod tests {
             0,
             Some(&selected_types),
             &feature_filter,
-            &BTreeMap::new(),
             false,
             false,
         )
@@ -3028,7 +3053,6 @@ mod tests {
             0,
             Some(&selected_types),
             &feature_filter,
-            &BTreeMap::new(),
             false,
             false,
         )
@@ -3343,84 +3367,6 @@ mod tests {
         );
     }
 
-    /// Test plan 3.1: `--object-attributes` subsets the intermediary tile
-    /// attributes to only the requested `name:type` mappings.
-    #[test]
-    fn object_attributes_subset_the_incoming_cityobject_attributes() {
-        let mut model = parent_attribute_remapping_fixture(serde_json::json!({
-            "child_only": "child",
-            "levels": 3,
-            "shared": "child"
-        }));
-        let object_attribute_types = BTreeMap::from([
-            ("child_only".to_string(), ObjectAttributeType::String),
-            ("levels".to_string(), ObjectAttributeType::Int),
-        ]);
-
-        apply_object_attribute_types(&mut model, &object_attribute_types)
-            .expect("attribute subsetting should succeed");
-        let feature = feature_json(&model);
-        let attributes = feature["CityObjects"]["building-part"]["attributes"]
-            .as_object()
-            .expect("attributes should exist");
-
-        assert_eq!(attributes.len(), 2);
-        assert!(attributes.contains_key("child_only"));
-        assert!(attributes.contains_key("levels"));
-        assert!(!attributes.contains_key("shared"));
-    }
-
-    /// Test plan 3.2: `--object-attributes` coerces values to the requested
-    /// glTF metadata scalar types for string, bool, int, and float mappings.
-    #[test]
-    fn object_attributes_coerce_values_to_the_requested_types() {
-        let mut model = cityjson_lib::json::from_feature_slice(
-            br#"{
-                "type":"CityJSONFeature",
-                "id":"building",
-                "CityObjects":{
-                    "building":{
-                        "type":"Building",
-                        "attributes":{
-                            "as_text":7,
-                            "as_bool":"true",
-                            "as_int":9.0,
-                            "as_float":3
-                        },
-                        "geometry":[{"type":"MultiSurface","lod":"1","boundaries":[[[0,1,2]]]}]
-                    }
-                },
-                "vertices":[[0,0,0],[1,0,0],[0,1,0]]
-            }"#,
-        )
-        .expect("attribute type fixture should parse");
-        let object_attribute_types = BTreeMap::from([
-            ("as_text".to_string(), ObjectAttributeType::String),
-            ("as_bool".to_string(), ObjectAttributeType::Bool),
-            ("as_int".to_string(), ObjectAttributeType::Int),
-            ("as_float".to_string(), ObjectAttributeType::Float),
-        ]);
-
-        apply_object_attribute_types(&mut model, &object_attribute_types)
-            .expect("attribute coercion should succeed");
-        let feature = feature_json(&model);
-
-        assert_eq!(
-            feature_attribute_value(&feature, "building", "as_text"),
-            Some(&Value::String("7".to_string()))
-        );
-        assert_eq!(
-            feature_attribute_value(&feature, "building", "as_bool"),
-            Some(&Value::Bool(true))
-        );
-        assert!(feature_attribute_value(&feature, "building", "as_int")
-            .and_then(Value::as_i64)
-            .is_some_and(|value| value == 9));
-        assert!(feature_attribute_value(&feature, "building", "as_float")
-            .and_then(Value::as_f64)
-            .is_some_and(|value| (value - 3.0).abs() < f64::EPSILON));
-    }
-
     /// Test plan 4.1: without any explicit `--lod-*` selectors, each
     /// multi-geometry CityObject keeps its highest available LoD by default.
     #[test]
@@ -3627,7 +3573,7 @@ mod tests {
         let quadtree = build_quadtree(&world);
         let feature_ids = collect_tile_feature_ids(&world, &quadtree);
 
-        let model = build_tile_model_from_feature_ids(&world, &feature_ids, &BTreeMap::new(), true)
+        let model = build_tile_model_from_feature_ids(&world, &feature_ids, true)
             .expect("build tile model with inherited attributes");
         let model_feature = feature_json(&model);
 
@@ -3681,7 +3627,7 @@ mod tests {
         let quadtree = build_quadtree(&world);
         let feature_ids = collect_tile_feature_ids(&world, &quadtree);
 
-        let model = build_tile_model_from_feature_ids(&world, &feature_ids, &BTreeMap::new(), true)
+        let model = build_tile_model_from_feature_ids(&world, &feature_ids, true)
             .expect("build tile model with inherited attributes");
         let model_feature = feature_json(&model);
 
@@ -3742,9 +3688,8 @@ mod tests {
         let quadtree = build_quadtree(&world);
         let feature_ids = collect_tile_feature_ids(&world, &quadtree);
 
-        let model =
-            build_tile_model_from_feature_ids(&world, &feature_ids, &BTreeMap::new(), false)
-                .expect("build tile model");
+        let model = build_tile_model_from_feature_ids(&world, &feature_ids, false)
+            .expect("build tile model");
         let retained = retained_lods_by_object_id(&model);
 
         assert!(retained

@@ -284,12 +284,12 @@ fn convert_to_obj_can_clip_to_bbox() {
 
 #[test]
 fn convert_to_cityjson_writes_parseable_cityjson() {
-    let model =
+    let mut model =
         json::merge_feature_stream_slice(include_bytes!("data/multi_feature_types.city.jsonl"))
             .expect("fixture should merge");
     let output_path = stable_output_path_with_suffix("convert_to_cityjson", "city.json");
 
-    convert_to_cityjson(&model, &output_path, &JsonExportOptions::default())
+    convert_to_cityjson(&mut model, &output_path, &JsonExportOptions::default())
         .expect("CityJSON conversion should succeed");
 
     let root: Value =
@@ -321,12 +321,12 @@ fn convert_to_cityjsonseq_writes_header_and_features() {
             .unwrap(),
     )
     .expect("second feature should parse");
-    let features = vec![feature_a, feature_b];
+    let mut features = vec![feature_a, feature_b];
     let output_path = stable_output_path_with_suffix("convert_to_cityjsonseq", "city.jsonl");
 
     convert_to_cityjsonseq(
         &base,
-        &features,
+        &mut features,
         &output_path,
         &CityJsonSeqExportOptions::default(),
     )
@@ -344,10 +344,10 @@ fn cjconvert_can_write_cityjson_cityjsonseq_and_obj() {
     let cityjsonseq_output = stable_output_path_with_suffix("cjconvert_cityjsonseq", "city.jsonl");
     let obj_output = stable_output_path_with_suffix("cjconvert_obj", "obj");
     let cityjson_input = stable_output_path_with_suffix("cjconvert_input", "city.json");
-    let model =
+    let mut model =
         json::merge_feature_stream_slice(include_bytes!("data/multi_feature_types.city.jsonl"))
             .expect("fixture should merge");
-    convert_to_cityjson(&model, &cityjson_input, &JsonExportOptions::default())
+    convert_to_cityjson(&mut model, &cityjson_input, &JsonExportOptions::default())
         .expect("write cjconvert input");
 
     let cityjson_status = Command::new(env!("CARGO_BIN_EXE_cjconvert"))
@@ -826,8 +826,100 @@ fn convert_to_glb_omits_empty_string_metadata_columns() {
 }
 
 #[test]
-fn convert_to_glb_sanitizes_structural_metadata_property_names() {
-    let model = json::from_slice(
+fn convert_to_glb_preserves_or_rejects_structural_metadata_property_ids() {
+    let model = metadata_property_id_model();
+    let specification_dir = tempfile::tempdir().expect("temporary specification directory");
+    let manifest_path = specification_dir.path().join("manifest.json");
+    fs::write(
+        specification_dir.path().join("semantic.json"),
+        serde_json::json!({
+            "3df_id": {"type":"string","nullable":true,"semanticType":"test:id","source":"test","description":{"en":"id"}},
+            "3df_class": {"type":"string","nullable":true,"semanticType":"test:class","source":"test","description":{"en":"class"}},
+            "df_id": {"type":"string","nullable":true,"semanticType":"test:id-legal","source":"test","description":{"en":"legal id"}},
+            "df_class": {"type":"string","nullable":true,"semanticType":"test:class-legal","source":"test","description":{"en":"legal class"}},
+            "bad-name": {"type":"string","nullable":true,"semanticType":"test:invalid","source":"test","description":{"en":"invalid identifier"}}
+        })
+        .to_string(),
+    )
+    .expect("write semantic catalogue");
+    fs::write(
+        specification_dir.path().join("cityjson.json"),
+        serde_json::json!({"format":"cityjson","objects":{}}).to_string(),
+    )
+    .expect("write CityJSON projection");
+    fs::write(
+        specification_dir.path().join("gpkg.json"),
+        serde_json::json!({"format":"gpkg","containers":[]}).to_string(),
+    )
+    .expect("write GeoPackage projection");
+    let tiles_path = specification_dir.path().join("tiles.json");
+    fs::write(
+        &tiles_path,
+        serde_json::json!({
+            "format":"ogc3dtiles",
+            "tilesets":[{
+                "selector":{"lod":"lod22"},
+                "class":"cityobject",
+                "properties":{
+                    "df_id":{"componentType":"STRING","noData":""},
+                    "df_class":{"componentType":"STRING","noData":""}
+                }
+            }]
+        })
+        .to_string(),
+    )
+    .expect("write valid Tiles projection");
+    fs::write(
+        &manifest_path,
+        serde_json::json!({
+            "contractVersion":"1.0",
+            "semantic":"semantic.json",
+            "projections":{
+                "cityjson":"cityjson.json",
+                "gpkg":"gpkg.json",
+                "ogc3dtiles":"tiles.json"
+            }
+        })
+        .to_string(),
+    )
+    .expect("write manifest");
+    let specification = cityjson_convert::attributes::AttributeSpecification::load(&manifest_path)
+        .expect("load valid attribute specification");
+    let output_path = stable_output_path("exact-metadata-properties");
+    let options = ExportOptions {
+        attribute_specification: Some(std::sync::Arc::new(specification)),
+        attribute_tileset: Some("lod22".to_string()),
+        ..ExportOptions::default()
+    };
+
+    convert_to_glb(&model, &output_path, &options)
+        .expect("GLB conversion should preserve legal property IDs exactly");
+
+    let glb_bytes = fs::read(&output_path).expect("test GLB should be written");
+    let root = read_glb_json(&glb_bytes);
+    let properties = root["extensions"]["EXT_structural_metadata"]["schema"]["classes"]
+        ["cityobject"]["properties"]
+        .as_object()
+        .expect("metadata schema should contain selected properties");
+
+    assert!(properties.contains_key("df_id"));
+    assert!(properties.contains_key("df_class"));
+    assert!(!properties.contains_key("_df_id"));
+    assert!(!properties.contains_key("_df_class"));
+
+    let table_properties = root["extensions"]["EXT_structural_metadata"]["propertyTables"][0]
+        ["properties"]
+        .as_object()
+        .expect("property table should use the selected names");
+    assert!(table_properties.contains_key("df_id"));
+    assert!(table_properties.contains_key("df_class"));
+    assert!(!table_properties.contains_key("_df_id"));
+
+    assert_invalid_metadata_ids(&tiles_path, &manifest_path);
+}
+
+fn metadata_property_id_model() -> cityjson_lib::CityModel {
+    json::from_slice(
         br#"{
             "type":"CityJSON",
             "version":"2.0",
@@ -835,8 +927,9 @@ fn convert_to_glb_sanitizes_structural_metadata_property_names() {
                 "building-1":{
                     "type":"Building",
                     "attributes":{
-                        "3df_id":"building-1",
-                        "3df_class":"Building"
+                        "df_id":"building-1",
+                        "df_class":"Building",
+                        "bad-name":"unused source attribute"
                     },
                     "geometry":[{
                         "type":"MultiSurface",
@@ -852,30 +945,45 @@ fn convert_to_glb_sanitizes_structural_metadata_property_names() {
             ]
         }"#,
     )
-    .expect("inline CityJSON fixture should parse");
-    let output_path = stable_output_path("sanitized-metadata-properties");
+    .expect("inline CityJSON fixture should parse")
+}
 
-    convert_to_glb(&model, &output_path, &ExportOptions::default())
-        .expect("GLB conversion should succeed with numeric-leading metadata names");
+fn assert_invalid_metadata_ids(tiles_path: &std::path::Path, manifest_path: &std::path::Path) {
+    fs::write(
+        tiles_path,
+        serde_json::json!({
+            "format":"ogc3dtiles",
+            "tilesets":[{
+                "selector":{"lod":"lod22"},
+                "class":"cityobject",
+                "properties":{
+                    "df_id":{"componentType":"STRING","noData":""},
+                    "df_class":{"componentType":"STRING","noData":""},
+                    "3df_id":{"componentType":"STRING","noData":""},
+                    "bad-name":{"componentType":"STRING","noData":""}
+                }
+            }]
+        })
+        .to_string(),
+    )
+    .expect("write invalid Tiles projection");
+    let invalid_specification =
+        cityjson_convert::attributes::AttributeSpecification::load(manifest_path)
+            .expect_err("invalid metadata IDs should fail bundle validation");
+    assert!(invalid_specification.to_string().contains("3df_id"));
 
-    let glb_bytes = fs::read(&output_path).expect("test GLB should be written");
-    let root = read_glb_json(&glb_bytes);
-    let properties = root["extensions"]["EXT_structural_metadata"]["schema"]["classes"]
-        ["cityobject"]["properties"]
-        .as_object()
-        .expect("metadata schema should contain sanitized properties");
-
-    assert!(properties.contains_key("_3df_id"));
-    assert!(properties.contains_key("_3df_class"));
-    assert!(!properties.contains_key("3df_id"));
-    assert!(!properties.contains_key("3df_class"));
-
-    let table_properties = root["extensions"]["EXT_structural_metadata"]["propertyTables"][0]
-        ["properties"]
-        .as_object()
-        .expect("property table should use the same sanitized names");
-    assert!(table_properties.contains_key("_3df_id"));
-    assert!(table_properties.contains_key("_3df_class"));
+    fs::write(
+        tiles_path,
+        serde_json::json!({
+            "format":"ogc3dtiles",
+            "tilesets":[{"selector":{"lod":"lod22"},"class":"3dclass","properties":{}}]
+        })
+        .to_string(),
+    )
+    .expect("write invalid Tiles class ID");
+    let invalid_class = cityjson_convert::attributes::AttributeSpecification::load(manifest_path)
+        .expect_err("invalid metadata class IDs should fail bundle validation");
+    assert!(invalid_class.to_string().contains("3dclass"));
 }
 
 #[test]
@@ -1667,38 +1775,403 @@ fn convert_to_glb_uses_custom_metadata_class_and_feature_colors() {
 
 #[test]
 fn convert_to_glb_compresses_metadata_numeric_columns() {
-    let model =
+    let specification = metadata_compression_specification();
+    let model = metadata_compression_model();
+    let options = assert_compressed_object_metadata(&model, specification);
+    assert_boolean_array_metadata(&model, &options);
+    assert_semantic_surface_metadata(&options);
+}
+
+fn metadata_compression_specification() -> cityjson_convert::attributes::AttributeSpecification {
+    let directory = tempfile::tempdir().expect("temporary specification directory");
+    fs::write(
+        directory.path().join("manifest.json"),
+        serde_json::json!({
+            "contractVersion": "1.0",
+            "semantic": "semantic.json",
+            "projections": {
+                "cityjson": "cityjson.json",
+                "gpkg": "gpkg.json",
+                "ogc3dtiles": "tiles.json"
+            }
+        })
+        .to_string(),
+    )
+    .expect("write manifest");
+    fs::write(
+        directory.path().join("semantic.json"),
+        serde_json::json!({
+            "levels": { "type": "int", "nullable": true, "semanticType": "test:levels", "source": "test", "description": {"en": "levels"} },
+            "depth": { "type": "float", "nullable": true, "semanticType": "test:depth", "source": "test", "description": {"en": "depth"} },
+            "name": { "type": "string", "nullable": true, "semanticType": "test:name", "source": "test", "description": {"en": "name"} },
+            "occupied": { "type": "bool", "nullable": true, "semanticType": "test:occupied", "source": "test", "description": {"en": "occupied"} },
+            "codes": { "type": "array", "nullable": true, "semanticType": "test:codes", "source": "test", "description": {"en": "codes"}, "items": { "type": "int", "nullable": false, "semanticType": "test:code", "description": {"en": "code"} } },
+            "flags": { "type": "array", "nullable": true, "semanticType": "test:flags", "source": "test", "description": {"en": "flags"}, "items": { "type": "bool", "nullable": false, "semanticType": "test:flag", "description": {"en": "flag"} } },
+            "labels": { "type": "array", "nullable": true, "semanticType": "test:labels", "source": "test", "description": {"en": "labels"}, "items": { "type": "string", "nullable": false, "semanticType": "test:label", "description": {"en": "label"} } },
+            "surface_label": { "type": "string", "nullable": true, "semanticType": "test:surface-label", "source": "test", "description": {"en": "surface label"} },
+            "collision_depth": { "type": "float", "nullable": true, "semanticType": "test:collision-depth", "source": "test", "description": {"en": "collision depth"} },
+            "never_seen": { "type": "string", "nullable": true, "semanticType": "test:never-seen", "source": "test", "description": {"en": "never seen"} }
+        }).to_string(),
+    )
+    .expect("write semantic catalogue");
+    fs::write(
+        directory.path().join("cityjson.json"),
+        serde_json::json!({ "format": "cityjson", "objects": {} }).to_string(),
+    )
+    .expect("write CityJSON projection");
+    fs::write(
+        directory.path().join("gpkg.json"),
+        serde_json::json!({ "format": "gpkg", "containers": [] }).to_string(),
+    )
+    .expect("write GeoPackage projection");
+    fs::write(
+        directory.path().join("tiles.json"),
+        serde_json::json!({
+            "format": "ogc3dtiles",
+            "tilesets": [{
+                "selector": { "lod": "lod22" },
+                "class": "cityobject",
+                "properties": {
+                    "levels": { "componentType": "INT32", "noData": -2_147_483_648_i64 },
+                    "depth": { "componentType": "FLOAT32", "noData": 0.1 },
+                    "name": { "componentType": "STRING", "noData": "" },
+                    "occupied": { "componentType": "INT8", "encoding": "boolean-integer", "noData": -1 },
+                    "codes": { "componentType": "INT32", "shape": "array" },
+                    "flags": { "componentType": "INT8", "encoding": "boolean-integer", "shape": "array" },
+                    "labels": { "componentType": "STRING", "encoding": "json" },
+                    "surface_label": { "componentType": "STRING", "noData": "" },
+                    "collision_depth": { "componentType": "FLOAT32", "noData": 1.000_000_059_604_644_8 },
+                    "never_seen": { "componentType": "STRING", "noData": "" }
+                }
+            }]
+        }).to_string(),
+    )
+    .expect("write Tiles projection");
+    cityjson_convert::attributes::AttributeSpecification::load(
+        directory.path().join("manifest.json"),
+    )
+    .expect("load valid attribute specification")
+}
+
+fn metadata_compression_model() -> cityjson_lib::CityModel {
+    let mut model =
         json::merge_feature_stream_slice(include_bytes!("data/multi_feature_types.city.jsonl"))
             .expect("fixture feature stream should parse");
+    let feature_ids = model.cityobjects().ids().collect::<Vec<_>>();
+    for (index, feature) in feature_ids.iter().copied().enumerate() {
+        let attributes = model
+            .cityobjects_mut()
+            .get_mut(feature)
+            .expect("feature handle should remain valid")
+            .attributes_mut();
+        attributes.insert(
+            "depth".to_string(),
+            cityjson_lib::cityjson_types::v2_0::OwnedAttributeValue::Float(if index == 0 {
+                1.000_000_059_604_644_8
+            } else {
+                1.2 + f64::from(u32::try_from(index).expect("small test index"))
+            }),
+        );
+        attributes.insert(
+            "codes".to_string(),
+            cityjson_lib::cityjson_types::v2_0::OwnedAttributeValue::Vec(vec![
+                cityjson_lib::cityjson_types::v2_0::OwnedAttributeValue::Integer(
+                    i64::try_from(index).expect("small test index fits i64"),
+                ),
+            ]),
+        );
+        attributes.insert(
+            "flags".to_string(),
+            cityjson_lib::cityjson_types::v2_0::OwnedAttributeValue::Vec(if index == 0 {
+                Vec::new()
+            } else {
+                vec![cityjson_lib::cityjson_types::v2_0::OwnedAttributeValue::Bool(true)]
+            }),
+        );
+    }
+    let first_feature = *feature_ids
+        .first()
+        .expect("fixture should contain a feature");
+    model
+        .cityobjects_mut()
+        .get_mut(first_feature)
+        .expect("feature handle should remain valid")
+        .attributes_mut()
+        .insert(
+            "labels".to_string(),
+            cityjson_lib::cityjson_types::v2_0::OwnedAttributeValue::Vec(vec![
+                cityjson_lib::cityjson_types::v2_0::OwnedAttributeValue::String("roof".to_string()),
+                cityjson_lib::cityjson_types::v2_0::OwnedAttributeValue::String("wall".to_string()),
+            ]),
+        );
+    model
+}
+
+fn assert_compressed_object_metadata(
+    model: &cityjson_lib::CityModel,
+    specification: cityjson_convert::attributes::AttributeSpecification,
+) -> ExportOptions {
     let output_path = stable_output_path("multi-feature-types-metadata-compressed");
+    let options = ExportOptions {
+        attribute_specification: Some(std::sync::Arc::new(specification)),
+        attribute_tileset: Some("lod22".to_string()),
+        ..ExportOptions::default()
+    };
+    let decisions =
+        convert_to_glb(model, &output_path, &options).expect("GLB conversion should succeed");
+    let depth = decisions
+        .field(
+            cityjson_convert::attributes::AttributeFormat::Tiles,
+            "*",
+            "depth",
+        )
+        .expect("depth field decision");
+    assert!(
+        !depth.json_fallback(),
+        "depth should remain FLOAT32 with a safe marker"
+    );
+    let glb = fs::read(output_path).expect("test GLB should be written");
+    let root = read_glb_json(&glb);
+    assert_compressed_metadata_schema(&root);
+    assert_compressed_metadata_buffer_views(&root, &glb);
+    options
+}
 
-    convert_to_glb(&model, &output_path, &ExportOptions::default())
-        .expect("GLB conversion should succeed");
+fn assert_compressed_metadata_schema(root: &Value) {
+    let properties =
+        &root["extensions"]["EXT_structural_metadata"]["propertyTables"][0]["properties"];
+    let schema = &root["extensions"]["EXT_structural_metadata"]["schema"]["classes"]["cityobject"]
+        ["properties"];
+    assert_eq!(schema["labels"]["type"], "STRING");
+    assert_eq!(schema["labels"]["noData"], "null");
+    assert_eq!(schema["labels"]["extras"]["encoding"], "json");
+    assert!(properties["labels"]["stringOffsets"].as_u64().is_some());
+    assert_eq!(schema["codes"]["componentType"], "INT32");
+    assert_eq!(schema["codes"]["array"], true);
+    assert!(properties["codes"]["arrayOffsets"].as_u64().is_some());
+    assert_eq!(schema["flags"]["componentType"], "INT8");
+    assert_eq!(schema["flags"]["array"], true);
+    assert_eq!(schema["flags"]["extras"]["encoding"], "boolean-integer");
+    assert!(properties["flags"]["values"].as_u64().is_some());
+    assert!(properties["flags"]["arrayOffsets"].as_u64().is_some());
+    assert_eq!(schema["depth"]["noData"], f64::from(0.1_f32));
+}
 
-    let glb_bytes = fs::read(&output_path).expect("test GLB should be written");
-    let root = read_glb_json(&glb_bytes);
-    let properties = root["extensions"]["EXT_structural_metadata"]["propertyTables"][0]
-        ["properties"]
-        .as_object()
-        .expect("structural metadata property table should contain properties");
-
+fn assert_compressed_metadata_buffer_views(root: &Value, glb: &[u8]) {
+    let properties =
+        &root["extensions"]["EXT_structural_metadata"]["propertyTables"][0]["properties"];
     let levels_values = properties["levels"]["values"].as_u64().unwrap();
     let depth_values = properties["depth"]["values"].as_u64().unwrap();
     let name_offsets = properties["name"]["stringOffsets"].as_u64().unwrap();
     let name_values = properties["name"]["values"].as_u64().unwrap();
     let occupied_values = properties["occupied"]["values"].as_u64().unwrap();
+    assert!(buffer_view_is_meshopt_compressed(root, levels_values));
+    assert!(buffer_view_is_meshopt_compressed(root, depth_values));
+    assert!(buffer_view_is_meshopt_compressed(root, name_offsets));
+    assert!(!buffer_view_is_meshopt_compressed(root, name_values));
+    assert!(!buffer_view_is_meshopt_compressed(root, occupied_values));
+    let view_index = usize::try_from(occupied_values).expect("buffer view index fits usize");
+    let view = &root["bufferViews"][view_index];
+    let offset = usize::try_from(view["byteOffset"].as_u64().unwrap_or(0))
+        .expect("buffer offset fits usize");
+    let length =
+        usize::try_from(view["byteLength"].as_u64().unwrap()).expect("buffer length fits usize");
+    assert!(read_glb_bin(glb)[offset..offset + length].contains(&1));
+}
 
-    assert!(buffer_view_is_meshopt_compressed(&root, levels_values));
-    assert!(buffer_view_is_meshopt_compressed(&root, depth_values));
-    assert!(buffer_view_is_meshopt_compressed(&root, name_offsets));
-    assert!(
-        !buffer_view_is_meshopt_compressed(&root, name_values),
-        "string byte blobs still use raw buffer views"
+fn assert_boolean_array_metadata(model: &cityjson_lib::CityModel, options: &ExportOptions) {
+    let output_path = stable_output_path("multi-feature-types-boolean-array");
+    let uncompressed = ExportOptions {
+        attribute_specification: options.attribute_specification.clone(),
+        attribute_tileset: options.attribute_tileset.clone(),
+        meshopt_compression: false,
+        ..ExportOptions::default()
+    };
+    convert_to_glb(model, &output_path, &uncompressed)
+        .expect("GLB conversion should preserve boolean-integer array values");
+    let glb = fs::read(output_path).unwrap();
+    let root = read_glb_json(&glb);
+    let property =
+        &root["extensions"]["EXT_structural_metadata"]["propertyTables"][0]["properties"]["flags"];
+    let depth_property =
+        &root["extensions"]["EXT_structural_metadata"]["propertyTables"][0]["properties"]["depth"];
+    let bin = read_glb_bin(&glb);
+    let view_bytes = |view_index: usize| {
+        let view = &root["bufferViews"][view_index];
+        let offset = usize::try_from(view["byteOffset"].as_u64().unwrap_or(0)).unwrap();
+        let length = usize::try_from(view["byteLength"].as_u64().unwrap()).unwrap();
+        &bin[offset..offset + length]
+    };
+    let values = usize::try_from(property["values"].as_u64().unwrap()).unwrap();
+    let offsets = usize::try_from(property["arrayOffsets"].as_u64().unwrap()).unwrap();
+    let depth_values = usize::try_from(depth_property["values"].as_u64().unwrap()).unwrap();
+    assert_eq!(view_bytes(values), [1_u8]);
+    assert_eq!(
+        view_bytes(offsets),
+        [0_u32, 0, 1]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>()
     );
-    assert!(
-        !buffer_view_is_meshopt_compressed(&root, occupied_values),
-        "INT8 bool columns remain raw because meshopt attribute encoding requires 4-byte elements"
+    assert!(view_bytes(depth_values)
+        .as_chunks()
+        .0
+        .iter()
+        .any(|bytes| f32::from_le_bytes(*bytes).to_bits() == 1.0_f32.to_bits()));
+}
+
+fn semantic_surface_metadata_model() -> cityjson_lib::CityModel {
+    json::from_slice(
+        br#"{
+            "type":"CityJSON","version":"2.0",
+            "CityObjects":{"building-1":{"type":"Building","geometry":[{
+                "type":"MultiSurface","lod":"2.2",
+                "boundaries":[[[0,1,2]],[[1,3,2]],[[0,4,1]]],
+                "semantics":{"surfaces":[
+                    {"type":"RoofSurface","surface_label":"same","occupied":false,"levels":7,"collision_depth":1.0},
+                    {"type":"RoofSurface","surface_label":"same","occupied":false,"levels":7,"collision_depth":1.0}
+                ],"values":[0,0,1]}
+            }] }},
+            "vertices":[[0.0,0.0,0.0],[1.0,0.0,0.0],[0.0,1.0,0.0],[1.0,1.0,0.0],[0.0,-1.0,0.0]]
+        }"#,
+    )
+    .expect("inline semantic-surface CityJSON fixture should parse")
+}
+
+fn assert_semantic_surface_metadata(options: &ExportOptions) {
+    let model = semantic_surface_metadata_model();
+    let output_path = stable_output_path("semantic-surface-feature-metadata");
+    let surface_options = ExportOptions {
+        attribute_specification: options.attribute_specification.clone(),
+        attribute_tileset: options.attribute_tileset.clone(),
+        meshopt_compression: false,
+        quantize_geometry: false,
+        ..ExportOptions::default()
+    };
+    convert_to_glb(&model, &output_path, &surface_options)
+        .expect("GLB conversion should preserve semantic-surface features");
+    let glb = fs::read(output_path).expect("read semantic-surface GLB");
+    let root = read_glb_json(&glb);
+    assert_semantic_surface_schema(&root);
+    assert_semantic_surface_values(&root, &glb);
+    assert_semantic_surface_feature_ids(&root, &glb);
+}
+
+fn assert_semantic_surface_schema(root: &Value) {
+    let tables = root["extensions"]["EXT_structural_metadata"]["propertyTables"]
+        .as_array()
+        .expect("surface and CityObject property tables should exist");
+    assert_eq!(tables.len(), 2);
+    assert_eq!(tables[0]["count"], 1);
+    assert_eq!(tables[1]["count"], 2);
+    assert_eq!(tables[0]["class"], tables[1]["class"]);
+    assert_eq!(tables[0]["class"], "cityobject");
+    let schema = &root["extensions"]["EXT_structural_metadata"]["schema"]["classes"]["cityobject"]
+        ["properties"];
+    assert_eq!(schema["surface_label"]["type"], "STRING");
+    assert_eq!(schema["surface_label"]["noData"], "");
+    assert_eq!(schema["collision_depth"]["type"], "STRING");
+    assert_eq!(schema["collision_depth"]["extras"]["encoding"], "json");
+    assert_eq!(schema["collision_depth"]["noData"], "null");
+    assert!(schema.get("never_seen").is_none());
+    assert!(tables[0]["properties"].get("never_seen").is_none());
+    assert!(tables[1]["properties"].get("never_seen").is_none());
+}
+
+fn assert_semantic_surface_values(root: &Value, glb: &[u8]) {
+    let tables = &root["extensions"]["EXT_structural_metadata"]["propertyTables"];
+    let properties = &tables[1]["properties"];
+    let bin = read_glb_bin(glb);
+    let bytes_for_view = |index: usize| {
+        let view = &root["bufferViews"][index];
+        let offset = usize::try_from(view["byteOffset"].as_u64().unwrap_or(0)).unwrap();
+        let length = usize::try_from(view["byteLength"].as_u64().unwrap()).unwrap();
+        &bin[offset..offset + length]
+    };
+    let surface_values =
+        usize::try_from(properties["surface_label"]["values"].as_u64().unwrap()).unwrap();
+    let surface_offsets = usize::try_from(
+        properties["surface_label"]["stringOffsets"]
+            .as_u64()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(bytes_for_view(surface_values), b"samesame");
+    assert_eq!(
+        bytes_for_view(surface_offsets),
+        [0_u32, 4, 8]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>()
     );
+    let levels = usize::try_from(properties["levels"]["values"].as_u64().unwrap()).unwrap();
+    assert_eq!(
+        bytes_for_view(levels),
+        [7_i32, 7]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect::<Vec<_>>()
+    );
+    let object_offsets = usize::try_from(
+        tables[0]["properties"]["surface_label"]["stringOffsets"]
+            .as_u64()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        bytes_for_view(object_offsets),
+        [0_u32, 0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>()
+    );
+    let occupied = usize::try_from(properties["occupied"]["values"].as_u64().unwrap()).unwrap();
+    assert_eq!(bytes_for_view(occupied), [0_u8, 0_u8]);
+    let collision =
+        usize::try_from(properties["collision_depth"]["values"].as_u64().unwrap()).unwrap();
+    assert_eq!(bytes_for_view(collision), b"1.01.0");
+}
+
+fn assert_semantic_surface_feature_ids(root: &Value, glb: &[u8]) {
+    let primitive = &root["meshes"][0]["primitives"][0];
+    let feature_ids = &primitive["extensions"]["EXT_mesh_features"]["featureIds"];
+    assert_eq!(feature_ids[0]["propertyTable"], 0);
+    assert_eq!(feature_ids[1]["propertyTable"], 1);
+    assert_eq!(feature_ids[1]["nullFeatureId"], 2);
+    assert!(primitive["attributes"]["_FEATURE_ID_0"].as_u64().is_some());
+    assert!(feature_ids[0]["featureCount"].as_u64().unwrap() > 0);
+    let accessor_index =
+        usize::try_from(primitive["attributes"]["_FEATURE_ID_1"].as_u64().unwrap()).unwrap();
+    let accessor = &root["accessors"][accessor_index];
+    let bin = read_glb_bin(glb);
+    let view_index = usize::try_from(accessor["bufferView"].as_u64().unwrap()).unwrap();
+    let view = &root["bufferViews"][view_index];
+    let offset = usize::try_from(view["byteOffset"].as_u64().unwrap_or(0)).unwrap();
+    let count = usize::try_from(accessor["count"].as_u64().unwrap()).unwrap();
+    let feature_values = match accessor["componentType"].as_u64().unwrap() {
+        5121 => bin[offset..offset + count]
+            .iter()
+            .map(|value| u32::from(*value))
+            .collect::<Vec<_>>(),
+        5123 => bin[offset..offset + count * 2]
+            .as_chunks()
+            .0
+            .iter()
+            .map(|value| u32::from(u16::from_le_bytes(*value)))
+            .collect::<Vec<_>>(),
+        other => panic!("unexpected surface feature component type: {other}"),
+    };
+    assert_eq!(
+        feature_values.iter().filter(|value| **value == 0).count(),
+        6
+    );
+    assert_eq!(
+        feature_values.iter().filter(|value| **value == 1).count(),
+        3
+    );
+    assert!(feature_values.contains(&0));
+    assert!(feature_values.contains(&1));
+    assert!(!feature_values.contains(&2));
 }
 
 #[test]
