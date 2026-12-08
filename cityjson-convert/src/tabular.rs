@@ -1866,7 +1866,7 @@ fn semantic_handle_id(handle: SemanticHandle) -> u64 {
     u64::from(handle.raw_parts().0)
 }
 
-fn geometry_handle_id(handle: GeometryHandle) -> u64 {
+pub(crate) fn geometry_handle_id(handle: GeometryHandle) -> u64 {
     u64::from(handle.raw_parts().0)
 }
 

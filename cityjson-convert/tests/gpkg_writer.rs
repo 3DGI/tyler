@@ -22,9 +22,22 @@ fn model(objects: &str, reference_system: Option<&str>) -> CityModel {
 }
 
 fn write(model: &CityModel, directory: &TempDir) -> Connection {
+    write_with_options(model, directory, &GpkgExportOptions::default())
+}
+
+fn write_with_options(
+    model: &CityModel,
+    directory: &TempDir,
+    options: &GpkgExportOptions,
+) -> Connection {
     let output = directory.path().join("output.gpkg");
-    convert_to_gpkg(model, &output, &GpkgExportOptions::default()).expect("write GeoPackage");
+    convert_to_gpkg(model, &output, options).expect("write GeoPackage");
     Connection::open(output).expect("open GeoPackage")
+}
+
+fn scalar<T: rusqlite::types::FromSql>(conn: &Connection, sql: &str) -> T {
+    conn.query_row(sql, [], |row| row.get(0))
+        .expect("run scalar query")
 }
 
 fn column_names(conn: &Connection, table: &str) -> Vec<String> {
@@ -125,6 +138,181 @@ fn rejects_missing_or_non_epsg_source_crs_before_writing() {
             b"keep me"
         );
     }
+}
+
+/// Purpose: omit the feature `geom` of a fully semantically covered geometry and join it back through `geometry_id`.
+/// Input: one `BuildingPart` `Solid` (one shell, two surfaces) whose `semantics` values assign every surface, exported with `include_semantics`.
+/// Assertions: the feature row keeps `geometry_id` but has `geom IS NULL` in a nullable `geom` column, and the `semantics` rows carry the same `geometry_id` plus persisted `shell_ix`/`surface_ix`.
+#[test]
+fn omits_feature_geometry_when_fully_semantically_covered() {
+    let model = model(
+        r#""part":{"type":"BuildingPart","geometry":[{"type":"Solid","lod":"2.2","boundaries":[[[[0,1,2,0]],[[0,2,3,0]]]],"semantics":{"surfaces":[{"type":"RoofSurface"},{"type":"WallSurface"}],"values":[[0,1]]}}]}"#,
+        Some("EPSG:7415"),
+    );
+    let directory = TempDir::new().expect("create temporary directory");
+    let conn = write_with_options(
+        &model,
+        &directory,
+        &GpkgExportOptions {
+            include_semantics: true,
+            ..GpkgExportOptions::default()
+        },
+    );
+    assert!(column_names(&conn, "buildingpart_solid").contains(&"geometry_id".to_string()));
+    let geom_notnull: i64 = scalar(
+        &conn,
+        "SELECT \"notnull\" FROM pragma_table_info('buildingpart_solid') WHERE name = 'geom'",
+    );
+    assert_eq!(
+        geom_notnull, 0,
+        "geom must be nullable when semantics are exported"
+    );
+    let (geometry_id, geom_is_null): (i64, i64) = conn
+        .query_row(
+            "SELECT geometry_id, geom IS NULL FROM buildingpart_solid",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("read feature row");
+    assert_eq!(geom_is_null, 1, "fully covered geometry must omit geom");
+    let semantics: Vec<(i64, Option<i64>, Option<i64>, String)> = conn
+        .prepare("SELECT geometry_id, shell_ix, surface_ix, semantic_type FROM semantics ORDER BY surface_ix")
+        .expect("prepare semantics query")
+        .query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+            ))
+        })
+        .expect("query semantics")
+        .map(|row| row.expect("read semantics row"))
+        .collect();
+    assert_eq!(
+        semantics,
+        vec![
+            (geometry_id, Some(0), Some(0), "RoofSurface".to_string()),
+            (geometry_id, Some(0), Some(1), "WallSurface".to_string()),
+        ],
+        "semantics rows must join to the feature row via geometry_id and persist shell_ix/surface_ix"
+    );
+}
+
+/// Purpose: keep the feature geometry when only some primitives of a geometry have semantics.
+/// Input: one `BuildingPart` `MultiSurface` with two surfaces whose `semantics` values are `[0, null]`, exported with `include_semantics`.
+/// Assertions: the feature row keeps a non-NULL `geom`, and `semantics` contains only the one assigned surface.
+#[test]
+fn keeps_feature_geometry_when_semantics_are_partial() {
+    let model = model(
+        r#""part":{"type":"BuildingPart","geometry":[{"type":"MultiSurface","lod":"2.2","boundaries":[[[0,1,2,0]],[[3,4,5,3]]],"semantics":{"surfaces":[{"type":"RoofSurface"}],"values":[0,null]}}]}"#,
+        Some("EPSG:7415"),
+    );
+    let directory = TempDir::new().expect("create temporary directory");
+    let conn = write_with_options(
+        &model,
+        &directory,
+        &GpkgExportOptions {
+            include_semantics: true,
+            ..GpkgExportOptions::default()
+        },
+    );
+    let geom_is_null: i64 = scalar(&conn, "SELECT geom IS NULL FROM buildingpart_multisurface");
+    assert_eq!(geom_is_null, 0, "partially covered geometry must keep geom");
+    let semantics_rows: i64 = scalar(&conn, "SELECT COUNT(*) FROM semantics");
+    assert_eq!(
+        semantics_rows, 1,
+        "only the assigned primitive enters semantics"
+    );
+}
+
+/// Purpose: never omit feature geometry when the `semantics` layer is not part of the output.
+/// Input: one fully semantically covered `BuildingPart` `Solid` exported with default options (no `--gpkg-include-semantics`).
+/// Assertions: `geom` stays `NOT NULL` and populated, no `semantics` table exists, and the feature row still carries `geometry_id`.
+#[test]
+fn writes_feature_geometry_when_semantics_are_not_exported() {
+    let model = model(
+        r#""part":{"type":"BuildingPart","geometry":[{"type":"Solid","lod":"2.2","boundaries":[[[[0,1,2,0]]]],"semantics":{"surfaces":[{"type":"RoofSurface"}],"values":[[0]]}}]}"#,
+        Some("EPSG:7415"),
+    );
+    let directory = TempDir::new().expect("create temporary directory");
+    let conn = write(&model, &directory);
+    let geom_notnull: i64 = scalar(
+        &conn,
+        "SELECT \"notnull\" FROM pragma_table_info('buildingpart_solid') WHERE name = 'geom'",
+    );
+    assert_eq!(
+        geom_notnull, 1,
+        "geom stays NOT NULL without semantics export"
+    );
+    let geom_is_null: i64 = scalar(&conn, "SELECT geom IS NULL FROM buildingpart_solid");
+    assert_eq!(geom_is_null, 0);
+    assert!(column_names(&conn, "buildingpart_solid").contains(&"geometry_id".to_string()));
+    let semantics_tables: i64 = scalar(
+        &conn,
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'semantics'",
+    );
+    assert_eq!(semantics_tables, 0);
+}
+
+/// Purpose: apply the geometry omission per geometry row when one `CityObject` has several semantically covered geometries at different `LoD`s.
+/// Input: one `BuildingPart` with two fully covered `Solid` geometries at `LoD` 1.2 and 2.2, exported with `include_semantics` and `split_lod`.
+/// Assertions: both `LoD` layers retain their row with `geom IS NULL` and distinct `geometry_id` values, and `semantics` rows join to both through `geometry_id` and `geometry_lod`.
+#[test]
+fn omits_geometry_per_geometry_for_multi_lod_cityobject() {
+    let model = model(
+        r#""part":{"type":"BuildingPart","geometry":[{"type":"Solid","lod":"1.2","boundaries":[[[[0,1,2,0]],[[0,2,3,0]]]],"semantics":{"surfaces":[{"type":"RoofSurface"},{"type":"WallSurface"}],"values":[[0,1]]}},{"type":"Solid","lod":"2.2","boundaries":[[[[3,4,5,3]]]],"semantics":{"surfaces":[{"type":"GroundSurface"}],"values":[[0]]}}]}"#,
+        Some("EPSG:7415"),
+    );
+    let directory = TempDir::new().expect("create temporary directory");
+    let conn = write_with_options(
+        &model,
+        &directory,
+        &GpkgExportOptions {
+            include_semantics: true,
+            split_lod: true,
+            ..GpkgExportOptions::default()
+        },
+    );
+    let lod12_geometry_id: i64 = scalar(&conn, "SELECT geometry_id FROM buildingpart_solid_lod1_2");
+    let lod22_geometry_id: i64 = scalar(&conn, "SELECT geometry_id FROM buildingpart_solid_lod2_2");
+    assert_ne!(lod12_geometry_id, lod22_geometry_id);
+    for table in ["buildingpart_solid_lod1_2", "buildingpart_solid_lod2_2"] {
+        let (rows, with_geom): (i64, i64) = conn
+            .query_row(
+                &format!("SELECT COUNT(*), COUNT(geom) FROM {table}"),
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("count layer rows");
+        assert_eq!(
+            (rows, with_geom),
+            (1, 0),
+            "layer {table} retains its row without geom"
+        );
+    }
+    let semantics_geometry_ids: Vec<i64> = conn
+        .prepare("SELECT DISTINCT geometry_id FROM semantics ORDER BY geometry_id")
+        .expect("prepare distinct geometry ids")
+        .query_map([], |row| row.get(0))
+        .expect("query distinct geometry ids")
+        .map(|row| row.expect("read geometry id"))
+        .collect();
+    assert_eq!(
+        semantics_geometry_ids,
+        vec![
+            lod12_geometry_id.min(lod22_geometry_id),
+            lod12_geometry_id.max(lod22_geometry_id)
+        ]
+    );
+    let lods: Vec<String> = conn
+        .prepare("SELECT DISTINCT geometry_lod FROM semantics ORDER BY geometry_lod")
+        .expect("prepare distinct lods")
+        .query_map([], |row| row.get(0))
+        .expect("query distinct lods")
+        .map(|row| row.expect("read lod"))
+        .collect();
+    assert_eq!(lods, vec!["1.2".to_string(), "2.2".to_string()]);
 }
 
 /// Purpose: preserve deterministic tile identity, paths, and spatial extents without metadata fragments.
