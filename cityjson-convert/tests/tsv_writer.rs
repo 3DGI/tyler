@@ -469,7 +469,7 @@ fn converts_model_to_tsv_file_outputs() {
             let label = suffix.map_or_default(|suffix| format!("-{suffix}"));
             let path = dir.join("nested").join(format!("model{table}{label}.tsv"));
             let bytes = fs::read(&path).unwrap();
-            assert_ne!(bytes, [] as [u8; 0]);
+            assert_ne!(bytes, Vec::<u8>::new());
             previous.push((path, bytes));
         }
     }

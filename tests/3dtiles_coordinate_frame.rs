@@ -169,14 +169,14 @@ fn debug_replay_writes_epsg4979_regions_and_local_enu_glbs() {
         assert_local_enu_tileset(root);
         assert_eq!(
             root["content"]["uri"].as_str(),
-            Some(format!("t/{{level}}/{{x}}/{{level}}-{{x}}-{{y}}-{suffix}.glb").as_str())
+            Some(format!("t/{{level}}/{{x}}/{{y}}/{{level}}-{{x}}-{{y}}-{suffix}.glb").as_str())
         );
 
-        let glb_path = output.join(format!("t/0/0/0-0-0-{suffix}.glb"));
+        let glb_path = output.join(format!("t/0/0/0/0-0-0-{suffix}.glb"));
         assert!(find_first_glb(&output.join("t")).is_some());
         assert_eq!(
             glb_path.strip_prefix(&output).expect("GLB under output"),
-            Path::new(&format!("t/0/0/0-0-0-{suffix}.glb"))
+            Path::new(&format!("t/0/0/0/0-0-0-{suffix}.glb"))
         );
         assert_local_enu_glb(&glb_path);
         let subtree_template = root["implicitTiling"]["subtrees"]["uri"]

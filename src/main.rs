@@ -139,10 +139,7 @@ fn tile_file_path(
 }
 
 fn tile_directory_path(output_tiles_dir: &Path, tile: &TileCoord) -> PathBuf {
-    output_tiles_dir
-        .join(tile.level.to_string())
-        .join(tile.x.to_string())
-        .join(format!("{}-{}-{}", tile.level, tile.x, tile.y))
+    output_tiles_dir.join(OutputPaths::tile_dir_path(tile))
 }
 
 impl From<&spatial_structs::QuadTreeNodeId> for TileCoord {
@@ -3808,12 +3805,12 @@ mod tests {
         let path = write_debug_tile_input(&inputs_dir, &tile, b"{\"type\":\"CityJSONFeature\"}\n")
             .expect("write debug tile input");
 
-        assert_eq!(path, inputs_dir.join("1/2/1-2-3.city.jsonl"));
+        assert_eq!(path, inputs_dir.join("1/2/3/1-2-3.city.jsonl"));
         assert_eq!(
             fs::read(&path).expect("read debug tile input"),
             b"{\"type\":\"CityJSONFeature\"}\n"
         );
-        assert!(!inputs_dir.join("1/2/1-2-3.input").exists());
+        assert!(!inputs_dir.join("1/2/3/1-2-3.input").exists());
     }
 
     #[test]
