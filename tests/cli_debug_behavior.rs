@@ -208,22 +208,28 @@ fn assert_full_tile_file_names(root: &Path, paths: &[PathBuf], label: &str) {
             .collect::<Vec<_>>();
         assert_eq!(
             components.len(),
-            3,
+            4,
             "unexpected tile path: {}",
             path.display()
         );
-        let [level, x, file_name] = components.as_slice() else {
+        let [level, x, y, file_name] = components.as_slice() else {
             unreachable!("checked tile path component count");
         };
         let prefix = format!("{level}-{x}-");
         let unlabelled = file_name.replace(label, "");
-        let y = unlabelled
+        let file_y = unlabelled
             .strip_prefix(&prefix)
             .and_then(|name| name.split_once('.').map(|(stem, _)| stem))
             .expect("tile filename should include level-x-y");
         assert!(
-            !y.is_empty() && y.chars().all(|digit| digit.is_ascii_digit()),
+            !file_y.is_empty() && file_y.chars().all(|digit| digit.is_ascii_digit()),
             "tile filename should contain full numeric tile ID: {}",
+            path.display()
+        );
+        assert_eq!(
+            y,
+            &file_y,
+            "tile files should live in the <level>/<x>/<y> directory: {}",
             path.display()
         );
     }
@@ -246,7 +252,7 @@ fn assert_tsv_content_paths(output_dir: &Path, rows: &[Vec<String>], label: &str
         assert!(tile_id.next().is_none(), "tile_id should be level/x/y");
         assert_eq!(
             row[content_path_ix],
-            format!("t/{level}/{x}/{level}-{x}-{y}/cityobjects{label}.tsv")
+            format!("t/{level}/{x}/{y}/cityobjects{label}.tsv")
         );
         assert!(output_dir.join(&row[content_path_ix]).is_file());
     }
@@ -468,7 +474,7 @@ fn format_gpkg_writes_tile_databases_and_aggregate_metadata() {
             .expect("query aggregate metadata")
             .collect::<rusqlite::Result<Vec<_>>>()
             .expect("read aggregate metadata");
-        assert_ne!(rows, [] as [(String, String, Vec<u8>); 0]);
+        assert_ne!(rows, Vec::new());
         assert_eq!(
             rows.len(),
             tile_databases.len(),
@@ -485,7 +491,7 @@ fn format_gpkg_writes_tile_databases_and_aggregate_metadata() {
             );
             assert_eq!(
                 content_path,
-                format!("tiles/{level}/{x}/{level}-{x}-{y}{label}.gpkg")
+                format!("tiles/{level}/{x}/{y}/{level}-{x}-{y}{label}.gpkg")
             );
             assert!(output_dir.join(&content_path).is_file());
             assert!(extent.starts_with(b"GP"));
@@ -774,7 +780,7 @@ fn debug_3dtiles_tileset_only_skips_glb_conversion() {
         let tileset = read_json(&output_dir.join(format!("tileset{label}.json")));
         assert_eq!(
             first_content_uri(&tileset["root"]),
-            Some(format!("tiles/{{level}}/{{x}}/{{level}}-{{x}}-{{y}}{label}.glb").as_str())
+            Some(format!("tiles/{{level}}/{{x}}/{{y}}/{{level}}-{{x}}-{{y}}{label}.glb").as_str())
         );
         assert!(
             !output_dir.join("tiles").exists(),

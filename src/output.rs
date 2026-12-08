@@ -14,11 +14,17 @@ impl OutputPaths<'_> {
         cityjson_convert::output_filename(stem, extension, self.suffix)
     }
 
+    /// Directory (relative to the tiles dir) that holds all files of a single
+    /// tile: `<level>/<x>/<y>`. This is the one per-tile directory convention
+    /// for every per-tile output.
+    pub fn tile_dir_path(tile: &TileCoord) -> String {
+        format!("{}/{}/{}", tile.level, tile.x, tile.y)
+    }
+
     pub fn tile_path(&self, tile: &TileCoord, extension: &str) -> String {
         format!(
-            "{}/{}/{}",
-            tile.level,
-            tile.x,
+            "{}/{}",
+            Self::tile_dir_path(tile),
             self.filename(&format!("{}-{}-{}", tile.level, tile.x, tile.y), extension)
         )
     }
@@ -29,20 +35,16 @@ impl OutputPaths<'_> {
 
     pub fn tsv_uri(&self, tile: &TileCoord) -> String {
         format!(
-            "{}/{}/{}/{}-{}-{}/{}",
+            "{}/{}/{}",
             self.tiles_dir,
-            tile.level,
-            tile.x,
-            tile.level,
-            tile.x,
-            tile.y,
+            Self::tile_dir_path(tile),
             self.filename("cityobjects", "tsv")
         )
     }
 
     pub fn implicit_content_uri(&self) -> String {
         format!(
-            "{}/{{level}}/{{x}}/{}",
+            "{}/{{level}}/{{x}}/{{y}}/{}",
             self.tiles_dir,
             self.filename("{level}-{x}-{y}", "glb")
         )
