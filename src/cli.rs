@@ -918,9 +918,9 @@ mod tests {
         assert_eq!(
             cli.no_effect_info_messages(&[
                 OutputFormatKind::Cesium3dTiles,
-                OutputFormatKind::Cityjson
+                OutputFormatKind::Cityjson,
             ]),
-            [] as [String; 0]
+            Vec::<String>::new()
         );
     }
 
@@ -931,7 +931,7 @@ mod tests {
 
         assert_eq!(
             cli.no_effect_info_messages(&[OutputFormatKind::Cesium3dTiles]),
-            [] as [String; 0]
+            Vec::<String>::new()
         );
         assert!(cli.validate_parameter_combinations(&[cli.format]).is_ok());
     }

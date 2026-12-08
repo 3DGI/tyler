@@ -75,9 +75,9 @@
 //! produces these columns:
 //!
 //! ```text
-//! attributes__metrics__height  Float64
-//! attributes__metrics__slope   Float64
-//! attributes__tags             List<Utf8>
+//! attribute__metrics__height  Float64
+//! attribute__metrics__slope   Float64
+//! attribute__tags             List<Utf8>
 //! ```
 //!
 //! The direct `metrics` map is an inference node only and does not become a
@@ -100,13 +100,14 @@
 //! produces one column:
 //!
 //! ```text
-//! attributes__items  List<Struct{name: Utf8, count: UInt64}>
+//! attribute__items  List<Struct{name: Utf8, count: UInt64}>
 //! ```
 //!
 //! Here the `items` list remains a single column, so its item structs require a
 //! nested [`StructSchema`] and are read through a lazy [`StructValue`].
 //!
-//! Physical names start with the column origin and join path segments with `__`.
+//! Physical attribute names start with the uniform `attribute` prefix, for both
+//! `CityObject` and semantic attributes, and join path segments with `__`.
 //! Within a path segment, `%` is escaped as `%25` and literal `__` as `%5F%5F`.
 //! Conflicts are resolved case-insensitively and deterministically with `__2`,
 //! `__3`, and later suffixes. Null-only fields do not produce columns.
@@ -339,8 +340,7 @@ impl ColumnOrigin {
     /// Returns the physical source prefix used in flattened column names.
     fn physical_prefix(self) -> Option<&'static str> {
         match self {
-            Self::Attributes => Some("attributes"),
-            Self::SemanticAttributes => Some("attribute"),
+            Self::Attributes | Self::SemanticAttributes => Some("attribute"),
             Self::Extra | Self::MetadataExtra => None,
         }
     }
