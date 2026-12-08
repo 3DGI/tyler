@@ -100,6 +100,19 @@ stream with a `CityJSON` header followed by `CityJSONFeature` items.
 
 ## CLI
 
+Run the standalone Docker image with `3dgi/cjconvert:<release-tag>`. Set `tag` to
+the GitHub release tag, including any leading `v`. Mount the directory containing
+your data at `/data`, the container's working directory.
+
+```shell
+docker run --rm --user "$(id -u):$(id -g)" \
+  --mount "type=bind,source=$PWD,target=/data" \
+  "3dgi/cjconvert:$tag" input.city.json --output model.glb
+```
+
+The image includes bundled PROJ and its CRS database. To build it locally from
+the repository root, run `just build-cjconvert-docker` and use the `develop` tag.
+
 Convert a CityJSON file to a GLB file from the command line:
 
 ```shell
