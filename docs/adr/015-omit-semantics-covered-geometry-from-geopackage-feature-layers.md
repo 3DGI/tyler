@@ -13,7 +13,7 @@ Accepted
 
 ## Context
 
-With `--gpkg-include-semantics`, the GeoPackage stores every geometry twice:
+With `--gpkg-include-semantics`, the GeoPackage stored every geometry twice:
 once as the `geom` blob of the CityObject feature row
 (`<cityobject_type>_<geometry_family>[_lod<lod>]`), and once as semantic
 surface records in the `semantics` layer. Issue #154 measured this on a public
@@ -74,33 +74,78 @@ the source geometry handle id. This makes the join to
 `semantics.geometry_id` exact, which matters when `--gpkg-split-lod` is off and
 one CityObject contributes several `NULL`-geometry rows to the same layer.
 
-### Semantics layer gains `shell_ix` and `surface_ix`
+### Semantics layer gains the source primitive indices
 
-The `semantics` table persists the source `shell_ix` and `surface_ix` of each
-semantic surface as nullable `INTEGER` columns (they are `NULL` for non-solid
-geometry). Together with `geometry_id` and `primitive_ix`, this lets consumers
-reassemble a `Solid` boundary from its semantic surface rows without parsing
-the original CityJSON nesting.
+The `semantics` table persists the source position of each semantic primitive as
+nullable `INTEGER` columns: `solid_ix`, `shell_ix`, and `surface_ix` (plus the
+always-present `primitive_ix`, which is the flattened index across all
+primitives of the geometry). Together with `geometry_id`, this lets consumers
+reassemble the original boundary of a fully covered geometry from its semantic
+rows without parsing the original CityJSON nesting. See
+[Reconstructing geometries from the `semantics` layer](#reconstructing-geometries-from-the-semantics-layer).
 
-### The `semantics` layer stays a single table
+### One `semantics` table; feature layers stay split by geometry type and LoD
 
-`--gpkg-split-lod` applies only to the CityObject feature layers. The
-`semantics` layer is never split by CityObject type, geometry family, or LoD;
-`geometry_type` and `geometry_lod` remain filterable columns.
+The `semantics` layer is never split by CityObject type, geometry family, or
+LoD; `--gpkg-split-lod` applies only to the CityObject feature layers, and
+`geometry_type`/`geometry_lod` remain filterable columns in `semantics`.
 
-Rationale:
+Why the `semantics` layer stays single:
 
-- The issue #154 benchmark shows splitting semantics by
-  (CityObject type, geometry family, LoD) does not reduce raw size (0.16%) and
-  increases gzip size (12.9%), and tiles ship gzipped.
-- A single table is more convenient for SQL analysis: cross-LoD queries such as
-  "all roof surfaces of a building" are one `WHERE geometry_lod = '2.2' AND
-  semantic_type = 'RoofSurface'` query instead of a `UNION` over per-LoD
-  layers, and the join to feature layers is a single `geometry_id` join.
-- A single mixed-geometry `GEOMETRY` layer is standard GeoPackage practice for
-  annotation tables and opens fine in QGIS; users can filter by `geometry_lod`
-  or `semantic_type` in the layer properties. This mirrors the 3DCityDB
-  relational schema, which also keeps one semantic-surface relation.
+1. **Measured size**: issue #154's benchmark shows splitting semantics by
+   (CityObject type, geometry family, LoD) with all-NULL attribute columns
+   pruned is 0.16% smaller raw but 12.9% larger under gzip — and tiles ship as
+   `.gpkg.gz`, so gzip size is what matters. The duplication removal above is
+   the change that actually reduces size.
+2. **SQL convenience**: cross-LoD queries such as "all roof surfaces of a
+   building" are one `WHERE geometry_lod = '2.2' AND semantic_type =
+   'RoofSurface'` query with a single `geometry_id` join to the feature layers,
+   instead of a `UNION` over per-LoD layers.
+3. **GIS practice**: a single mixed-geometry `GEOMETRY` layer is standard
+   GeoPackage practice for annotation tables and opens fine in QGIS, where
+   `geometry_lod`/`semantic_type` work as layer filters. This mirrors the
+   3DCityDB relational schema, which also keeps one semantic-surface relation.
+
+Why the CityObject feature layers *are* split by geometry family and (with
+`--gpkg-split-lod`) by LoD, unlike `semantics`:
+
+- Feature layers hold the heavy geometry blobs, so partitioning matters for
+  size and for loading only the LoD a user needs; each layer also gets a
+  concrete homogeneous geometry type and its own extent, which desktop GIS
+  prefers over generic `GEOMETRY` layers (see ADR 012).
+- The `semantics` layer is an annotation/join table of small surface records —
+  after this change it also carries the full geometry of covered CityObjects,
+  but still as per-surface rows, so per-layer homogeneity buys nothing there
+  (measured above) while a single table keeps queries and joins simple.
+
+## Reconstructing geometries from the `semantics` layer
+
+For a fully covered geometry (feature row `geom IS NULL`), all primitives are
+present as `semantics` rows joined by `geometry_id`. Each row's `geom` is the
+full primitive geometry as ISO WKB with exact f64 coordinates — `PointZ` for
+points, `LineStringZ` for linestrings, `PolygonZ` with all rings for surfaces —
+so the primitive geometry itself always round-trips exactly. What the index
+columns add is the *nesting structure*. Reconstruction per source geometry type:
+
+| CityJSON geometry type | Semantics rows | Persisted indices | Reconstruction |
+|---|---|---|---|
+| `MultiPoint` | one row per point, `geom` = PointZ | `primitive_ix` (equals `point_ix`) | order by `primitive_ix` — lossless |
+| `MultiLineString` | one row per linestring, `geom` = LineStringZ with all vertices | `primitive_ix` (equals `linestring_ix`) | order by `primitive_ix` — lossless |
+| `MultiSurface`, `CompositeSurface` | one row per surface, `geom` = PolygonZ with all rings | `surface_ix` (equals `primitive_ix`) | order by `surface_ix` — lossless |
+| `Solid` | one row per surface, `geom` = PolygonZ | `shell_ix`, `surface_ix` | group by `shell_ix`, order within shell by `surface_ix` — lossless |
+| `MultiSolid`, `CompositeSolid` | one row per surface, `geom` = PolygonZ | `solid_ix`, `shell_ix`, `surface_ix` | group by `solid_ix`, then `shell_ix`, order within shell by `surface_ix` — lossless |
+| `GeometryInstance` | resolved to the template's effective geometry before export | follows the resolved type's row | lossless for the effective geometry; the instance/template structure is dropped by the GeoPackage mapping by design (ADR 012) |
+
+`point_ix` and `linestring_ix` are intentionally not persisted: for `MultiPoint`
+and `MultiLineString` they are always identical to `primitive_ix`, which is
+persisted. Empty shells or solids produce no rows and are therefore not
+reconstructable, but they carry no geometry either.
+
+This reconstruction only applies to fully covered geometries when
+`--gpkg-include-semantics` is enabled — the only rows with `geom = NULL`.
+Partially covered or semantics-free geometries keep their full `geom` in the
+feature layer and are reconstructed from the feature layer directly, losslessly
+for every geometry type.
 
 ## Consequences
 
@@ -112,28 +157,28 @@ Good:
 - Feature layers remain complete as attribute tables: every CityObject geometry
   still has a row with identity, `geometry_id`, type, and `lod`.
 - SQL and GIS consumers get an exact, unambiguous join between feature rows and
-  semantic surface records through `geometry_id`.
+  semantic primitive records through `geometry_id`, and can reassemble covered
+  geometries losslessly from `semantics` using the persisted primitive indices.
 
 Trade-offs:
 
 - The GeoPackage is no longer a standalone geometry source for covered
   CityObjects: reconstructing their geometry requires assembling the
-  `semantics` rows by `geometry_id` (and `shell_ix`/`surface_ix` for solids).
+  `semantics` rows by `geometry_id` and the primitive indices.
   CityObjects without full semantics are unaffected.
-- `point_ix`, `linestring_ix`, and `solid_ix` are still not persisted in the
-  `semantics` layer; `MultiPoint`, `MultiLineString`, and `MultiSolid`
-  reconstruction from semantics relies on `primitive_ix` alone.
 - For `GeometryInstance` sources, semantics are read from the resolved
   template geometry, matching how the `semantics` layer is built.
 - Schema changes for existing consumers: feature layers have a new
   `geometry_id` column and a nullable `geom` column when semantics are
-  exported; the `semantics` table has new `shell_ix`/`surface_ix` columns.
+  exported; the `semantics` table has new `solid_ix`/`shell_ix`/`surface_ix`
+  columns.
 
 ## Validation Plan
 
 - `cityjson-convert` tests cover: full coverage omits `geom` and persists
-  `shell_ix`/`surface_ix` with a matching `geometry_id`; partial coverage keeps
-  `geom`; no semantics export keeps `geom NOT NULL`; a multi-LoD CityObject gets
-  one `NULL`-geometry row per LoD layer with distinct `geometry_id` values
-  joining to `semantics`.
+  `solid_ix`/`shell_ix`/`surface_ix` with a matching `geometry_id`; `MultiSolid`
+  rows carry distinct `solid_ix` values; partial coverage keeps `geom`; no
+  semantics export keeps `geom NOT NULL`; a multi-LoD CityObject gets one
+  `NULL`-geometry row per LoD layer with distinct `geometry_id` values joining
+  to `semantics`.
 - `just ci` passes (fmt, clippy pedantic, check, build, workspace tests).

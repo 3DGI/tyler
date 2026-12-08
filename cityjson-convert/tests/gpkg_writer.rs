@@ -40,6 +40,10 @@ fn scalar<T: rusqlite::types::FromSql>(conn: &Connection, sql: &str) -> T {
         .expect("run scalar query")
 }
 
+/// Row shape read from the `semantics` table in the geometry-omission tests:
+/// `geometry_id`, `solid_ix`, `shell_ix`, `surface_ix`, `semantic_type`.
+type SemanticsIndexRow = (i64, Option<i64>, Option<i64>, Option<i64>, String);
+
 fn column_names(conn: &Connection, table: &str) -> Vec<String> {
     conn.prepare("SELECT name FROM pragma_table_info(?1) ORDER BY cid")
         .expect("prepare column query")
@@ -175,8 +179,10 @@ fn omits_feature_geometry_when_fully_semantically_covered() {
         )
         .expect("read feature row");
     assert_eq!(geom_is_null, 1, "fully covered geometry must omit geom");
-    let semantics: Vec<(i64, Option<i64>, Option<i64>, String)> = conn
-        .prepare("SELECT geometry_id, shell_ix, surface_ix, semantic_type FROM semantics ORDER BY surface_ix")
+    let semantics: Vec<SemanticsIndexRow> = conn
+        .prepare(
+            "SELECT geometry_id, solid_ix, shell_ix, surface_ix, semantic_type FROM semantics ORDER BY surface_ix",
+        )
         .expect("prepare semantics query")
         .query_map([], |row| {
             Ok((
@@ -184,6 +190,7 @@ fn omits_feature_geometry_when_fully_semantically_covered() {
                 row.get(1)?,
                 row.get(2)?,
                 row.get(3)?,
+                row.get(4)?,
             ))
         })
         .expect("query semantics")
@@ -192,10 +199,76 @@ fn omits_feature_geometry_when_fully_semantically_covered() {
     assert_eq!(
         semantics,
         vec![
-            (geometry_id, Some(0), Some(0), "RoofSurface".to_string()),
-            (geometry_id, Some(0), Some(1), "WallSurface".to_string()),
+            (
+                geometry_id,
+                None,
+                Some(0),
+                Some(0),
+                "RoofSurface".to_string()
+            ),
+            (
+                geometry_id,
+                None,
+                Some(0),
+                Some(1),
+                "WallSurface".to_string()
+            ),
         ],
-        "semantics rows must join to the feature row via geometry_id and persist shell_ix/surface_ix"
+        "semantics rows must join to the feature row via geometry_id and persist solid/shell/surface_ix"
+    );
+}
+
+/// Purpose: persist the solid grouping of `MultiSolid` semantics so multi-solid boundaries can be reassembled without loss.
+/// Input: one `BuildingPart` `MultiSolid` with two solids (one shell and one surface each), both surfaces fully assigned, exported with `include_semantics`.
+/// Assertions: the feature row omits `geom`, and the two `semantics` rows carry distinct `solid_ix` values (0 and 1) with `shell_ix`/`surface_ix` reset per solid.
+#[test]
+fn persists_solid_ix_for_multisolid_semantics() {
+    let model = model(
+        r#""part":{"type":"BuildingPart","geometry":[{"type":"MultiSolid","lod":"2.2","boundaries":[[[[[0,1,2,0]]]],[[[[3,4,5,3]]]]],"semantics":{"surfaces":[{"type":"RoofSurface"},{"type":"WallSurface"}],"values":[[[0]],[[1]]]}}]}"#,
+        Some("EPSG:7415"),
+    );
+    let directory = TempDir::new().expect("create temporary directory");
+    let conn = write_with_options(
+        &model,
+        &directory,
+        &GpkgExportOptions {
+            include_semantics: true,
+            ..GpkgExportOptions::default()
+        },
+    );
+    let geom_is_null: i64 = scalar(&conn, "SELECT geom IS NULL FROM buildingpart_multisolid");
+    assert_eq!(geom_is_null, 1, "fully covered MultiSolid must omit geom");
+    let semantics: Vec<SemanticsIndexRow> = conn
+        .prepare(
+            "SELECT geometry_id, solid_ix, shell_ix, surface_ix, semantic_type FROM semantics ORDER BY solid_ix",
+        )
+        .expect("prepare semantics query")
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+        })
+        .expect("query semantics")
+        .map(|row| row.expect("read semantics row"))
+        .collect();
+    let geometry_id: i64 = scalar(&conn, "SELECT geometry_id FROM buildingpart_multisolid");
+    assert_eq!(
+        semantics,
+        vec![
+            (
+                geometry_id,
+                Some(0),
+                Some(0),
+                Some(0),
+                "RoofSurface".to_string()
+            ),
+            (
+                geometry_id,
+                Some(1),
+                Some(0),
+                Some(0),
+                "WallSurface".to_string()
+            ),
+        ],
+        "solid_ix must distinguish the two solids even though shell_ix/surface_ix restart per solid"
     );
 }
 
