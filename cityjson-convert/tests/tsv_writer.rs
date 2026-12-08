@@ -74,8 +74,8 @@ fn writes_cityobjects_tsv_with_case_insensitive_collisions() {
         [
             "cityobject_id",
             "cityobject_type",
-            "attributes__eindRegistratie",
-            "attributes__eindregistratie__2"
+            "attribute__eindRegistratie",
+            "attribute__eindregistratie__2"
         ]
     );
     assert_eq!(rows[1][2], "first");
@@ -124,7 +124,7 @@ fn omits_geometry_ref_attributes_from_cityobjects_tsv() {
     write_cityobjects_tsv(&table, &TsvWriteOptions::default(), &mut bytes).unwrap();
     let rows = parse_tsv(&bytes);
 
-    assert!(!rows[0].contains(&"attributes__location".to_string()));
+    assert!(!rows[0].contains(&"attribute__location".to_string()));
 }
 
 #[test]
@@ -262,8 +262,8 @@ fn writes_cityobjects_tsv_with_filtering_ordinal_hierarchy_and_json_cells() {
             "cityobject_id",
             "cityobject_type",
             "cityobject_ix",
-            "attributes__name",
-            "attributes__scores",
+            "attribute__name",
+            "attribute__scores",
         ]
     );
     assert_eq!(rows[1][0], "building");
@@ -469,7 +469,7 @@ fn converts_model_to_tsv_file_outputs() {
             let label = suffix.map_or_default(|suffix| format!("-{suffix}"));
             let path = dir.join("nested").join(format!("model{table}{label}.tsv"));
             let bytes = fs::read(&path).unwrap();
-            assert_ne!(bytes, [] as [u8; 0]);
+            assert_ne!(bytes, Vec::<u8>::new());
             previous.push((path, bytes));
         }
     }

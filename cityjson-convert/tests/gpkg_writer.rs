@@ -66,9 +66,9 @@ fn isolates_schema_by_cityobject_type() {
     );
     let directory = TempDir::new().expect("create temporary directory");
     let conn = write(&model, &directory);
-    assert!(column_names(&conn, "building_multisurface").contains(&"attributes__name".to_string()));
+    assert!(column_names(&conn, "building_multisurface").contains(&"attribute__name".to_string()));
     assert!(
-        !column_names(&conn, "buildingpart_multisurface").contains(&"attributes__name".to_string())
+        !column_names(&conn, "buildingpart_multisurface").contains(&"attribute__name".to_string())
     );
 }
 
@@ -83,7 +83,13 @@ fn writes_absent_shared_layer_attributes_as_null() {
     );
     let directory = TempDir::new().expect("create temporary directory");
     let conn = write(&model, &directory);
-    let nulls: i64 = conn.query_row(r#"SELECT COUNT(*) FROM buildingpart_multisurface WHERE "attributes__roofType" IS NULL"#, [], |row| row.get(0)).expect("count NULL values");
+    let nulls: i64 = conn
+        .query_row(
+            r#"SELECT COUNT(*) FROM buildingpart_multisurface WHERE "attribute__roofType" IS NULL"#,
+            [],
+            |row| row.get(0),
+        )
+        .expect("count NULL values");
     assert_eq!(nulls, 1);
 }
 
@@ -98,7 +104,7 @@ fn disambiguates_case_insensitive_attribute_columns() {
     );
     let directory = TempDir::new().expect("create temporary directory");
     let conn = write(&model, &directory);
-    let values: (String, String) = conn.query_row(r#"SELECT "attributes__eindRegistratie", "attributes__eindregistratie__2" FROM building_multisurface"#, [], |row| Ok((row.get(0)?, row.get(1)?))).expect("read collision values");
+    let values: (String, String) = conn.query_row(r#"SELECT "attribute__eindRegistratie", "attribute__eindregistratie__2" FROM building_multisurface"#, [], |row| Ok((row.get(0)?, row.get(1)?))).expect("read collision values");
     assert_eq!(values, ("first".to_string(), "second".to_string()));
 }
 

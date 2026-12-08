@@ -130,7 +130,7 @@ fn tabulates_cityjson_fake_complete() {
     assert_eq!(rows[0].cityobject_type_name().to_string(), "BuildingPart");
     assert_eq!(rows[1].cityobject_type_name().to_string(), "+NoiseBuilding");
 
-    let height = column_index(&table, "attributes__measuredHeight");
+    let height = column_index(&table, "attribute__measuredHeight");
     let height_schema = &table.schema().columns[height];
     assert_eq!(height_schema.origin, ColumnOrigin::Attributes);
     assert_eq!(height_schema.logical_type, LogicalType::Float64);
@@ -204,9 +204,9 @@ fn borrows_source_values_and_traverses_nested_values_lazily() {
     let attributes = object.attributes().unwrap();
     let table = tabulate_cityobjects(&model).unwrap();
 
-    let name_ix = column_index(&table, "attributes__name");
-    let mixed_ix = column_index(&table, "attributes__mixed");
-    let items_ix = column_index(&table, "attributes__items");
+    let name_ix = column_index(&table, "attribute__name");
+    let mixed_ix = column_index(&table, "attribute__mixed");
+    let items_ix = column_index(&table, "attribute__items");
     assert!(table
         .schema()
         .columns
@@ -323,8 +323,8 @@ fn tabulates_cityobject_attributes_with_case_insensitive_collisions() {
     .expect("parse collision CityJSON");
     let table = tabulate_cityobjects(&model).unwrap();
 
-    let first = column_index(&table, "attributes__eindRegistratie");
-    let second = column_index(&table, "attributes__eindregistratie__2");
+    let first = column_index(&table, "attribute__eindRegistratie");
+    let second = column_index(&table, "attribute__eindregistratie__2");
     let row = table.rows().next().unwrap();
     assert!(matches!(
         row.value(first).unwrap().unwrap(),
@@ -695,7 +695,7 @@ fn skips_geometries_without_semantic_maps() {
             },
             "vertices":[[0,0,0],[1,0,0],[0,1,0]]
         }"#,
-        |rows| assert_eq!(rows, [] as [cityjson_convert::SemanticAssignmentRow<'_>; 0]),
+        |rows| assert_eq!(rows, Vec::new()),
     );
 }
 
@@ -785,7 +785,7 @@ fn omits_geometry_ref_attributes_from_cityobject_schema() {
         .schema()
         .columns
         .iter()
-        .all(|column| column.name != "attributes__location"));
+        .all(|column| column.name != "attribute__location"));
 }
 
 #[test]
