@@ -1605,23 +1605,3 @@ checksum = "27bc9d5b815bc103f142aa054f561d9187d191692ec7c2d1e2b4737f8dbd7296"
 dependencies = [
  "zune-core",
 ]
-
-[[patch.unused]]
-name = "cityjson-index"
-version = "0.11.0"
-source = "git+https://github.com/3DGI/cityjson-rs.git?branch=main#5863a8ccb11c3506696c3949f4014fe8c7a853cb"
-
-[[patch.unused]]
-name = "cityjson-json"
-version = "0.11.0"
-source = "git+https://github.com/3DGI/cityjson-rs.git?branch=main#5863a8ccb11c3506696c3949f4014fe8c7a853cb"
-
-[[patch.unused]]
-name = "cityjson-lib"
-version = "0.11.0"
-source = "git+https://github.com/3DGI/cityjson-rs.git?branch=main#5863a8ccb11c3506696c3949f4014fe8c7a853cb"
-
-[[patch.unused]]
-name = "cityjson-types"
-version = "0.11.0"
-source = "git+https://github.com/3DGI/cityjson-rs.git?branch=main#5863a8ccb11c3506696c3949f4014fe8c7a853cb"

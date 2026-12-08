@@ -218,7 +218,7 @@ fn add_surface(
     // earcutr normalizes the outer ring to positive 2D winding. Map that
     // known 2D orientation back to the selected 3D projection once per surface.
     let reverse_earcut_winding = should_reverse_earcut_winding(drop_axis, surface_normal);
-    for tri in triangulated.chunks_exact(3) {
+    for tri in triangulated.as_chunks::<3>().0 {
         let orig0 = source_index_map[tri[0]];
         let orig1 = source_index_map[tri[1]];
         let orig2 = source_index_map[tri[2]];

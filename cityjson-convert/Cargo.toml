@@ -5,7 +5,6 @@ edition = "2021"
 authors = ["Balázs Dukai <balazs.dukai@3dgi.nl>", "Ravi Peters <ravi.peters@3dgi.nl>"]
 description = "CityJSON format converter"
 repository = "https://github.com/3DGI/tyler"
-homepage = "https://github.com/3DGI/tyler"
 documentation = "https://docs.rs/cityjson-convert/"
 readme = "README.md"
 license = "Apache-2.0"

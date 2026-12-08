@@ -915,11 +915,13 @@ mod tests {
         let mut cli = Cli::try_parse_from(dataset_args()).unwrap();
         cli.grid_minz = Some(-10);
 
-        assert!(cli
-            .no_effect_info_messages(
-                &[OutputFormatKind::Cesium3dTiles, OutputFormatKind::Cityjson,]
-            )
-            .is_empty());
+        assert_eq!(
+            cli.no_effect_info_messages(&[
+                OutputFormatKind::Cesium3dTiles,
+                OutputFormatKind::Cityjson
+            ]),
+            [] as [String; 0]
+        );
     }
 
     #[test]
@@ -927,9 +929,10 @@ mod tests {
         let mut cli = Cli::try_parse_from(dataset_args()).unwrap();
         cli.grid_minz = Some(-10);
 
-        assert!(cli
-            .no_effect_info_messages(&[OutputFormatKind::Cesium3dTiles])
-            .is_empty());
+        assert_eq!(
+            cli.no_effect_info_messages(&[OutputFormatKind::Cesium3dTiles]),
+            [] as [String; 0]
+        );
         assert!(cli.validate_parameter_combinations(&[cli.format]).is_ok());
     }
 

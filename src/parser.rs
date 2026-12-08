@@ -1403,7 +1403,7 @@ mod tests {
         let model = from_feature_file_with_base(pb, &base).unwrap();
         let stats = selected_geometry_stats(&model, Some(&vec![CityObjectType::Building]));
         assert!(stats.bbox.is_some());
-        assert!(!stats.selected_vertices.is_empty());
+        assert_ne!(stats.selected_vertices, [] as [GeometryVertexIndex<u32>; 0]);
         let bbox = stats.bbox.unwrap();
         assert!(bbox[0] > 0.0);
         assert!(bbox[1] > 0.0);
