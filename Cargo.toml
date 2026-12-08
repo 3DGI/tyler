@@ -1,11 +1,10 @@
 [package]
 name = "tyler"
-version = "1.0.0-alpha3"
+version = "1.0.0-alpha4"
 edition = "2021"
 authors = ["Balázs Dukai <balazs.dukai@3dgi.nl>", "Ravi Peters <ravi.peters@3dgi.nl>"]
 description = "Create tiles from 3D city objects encoded as CityJSONFeatures."
 repository = "https://github.com/3DGI/tyler"
-homepage = "https://github.com/3DGI/tyler"
 documentation = "https://github.com/3DGI/tyler"
 readme = "README.md"
 license = "Apache-2.0"
@@ -19,9 +18,9 @@ name = "tyler"
 path = "src/main.rs"
 
 [dependencies]
-cityjson-lib = { version = "0.11.0", default-features = false }
-cityjson-index = { version = "0.11.0" }
-cityjson-convert = { version = "1.0.0-alpha3", default-features = false }
+cityjson-lib = { version = "0.12.1", default-features = false }
+cityjson-index = { version = "0.12.1" }
+cityjson-convert = { version = "1.0.0-alpha4", default-features = false }
 log = "0.4.17"
 env_logger = "0.10.0"
 clap = { version = "4.0.32", features = ["cargo", "derive"] }
@@ -56,7 +55,3 @@ resolver = "2"
 
 [patch.crates-io]
 cityjson-convert = { path = "cityjson-convert" }
-cityjson-lib = { git = "https://github.com/3DGI/cityjson-rs.git", branch = "main" }
-cityjson-index = { git = "https://github.com/3DGI/cityjson-rs.git", branch = "main" }
-cityjson-types = { git = "https://github.com/3DGI/cityjson-rs.git", branch = "main" }
-cityjson-json = { git = "https://github.com/3DGI/cityjson-rs.git", branch = "main" }

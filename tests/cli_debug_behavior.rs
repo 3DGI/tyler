@@ -468,7 +468,7 @@ fn format_gpkg_writes_tile_databases_and_aggregate_metadata() {
             .expect("query aggregate metadata")
             .collect::<rusqlite::Result<Vec<_>>>()
             .expect("read aggregate metadata");
-        assert!(!rows.is_empty());
+        assert_ne!(rows, [] as [(String, String, Vec<u8>); 0]);
         assert_eq!(
             rows.len(),
             tile_databases.len(),

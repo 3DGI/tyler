@@ -695,7 +695,7 @@ fn skips_geometries_without_semantic_maps() {
             },
             "vertices":[[0,0,0],[1,0,0],[0,1,0]]
         }"#,
-        |rows| assert!(rows.is_empty()),
+        |rows| assert_eq!(rows, [] as [cityjson_convert::SemanticAssignmentRow<'_>; 0]),
     );
 }
 

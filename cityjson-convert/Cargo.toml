@@ -1,11 +1,10 @@
 [package]
 name = "cityjson-convert"
-version = "1.0.0-alpha3"
+version = "1.0.0-alpha4"
 edition = "2021"
 authors = ["Balázs Dukai <balazs.dukai@3dgi.nl>", "Ravi Peters <ravi.peters@3dgi.nl>"]
 description = "CityJSON format converter"
 repository = "https://github.com/3DGI/tyler"
-homepage = "https://github.com/3DGI/tyler"
 documentation = "https://docs.rs/cityjson-convert/"
 readme = "README.md"
 license = "Apache-2.0"
@@ -18,8 +17,8 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1.0"
-cityjson-lib = { version = "0.11.0", default-features = false }
-cityjson-index = { version = "0.11.0", default-features = false }
+cityjson-lib = { version = "0.12.1", default-features = false }
+cityjson-index = { version = "0.12.1", default-features = false }
 clap = { version = "4.6", features = ["cargo", "derive"] }
 csv = "1"
 earcutr = "0.5.0"

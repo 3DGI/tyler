@@ -466,12 +466,10 @@ fn converts_model_to_tsv_file_outputs() {
             "_cityobject_hierarchy",
             "_semantic_hierarchy",
         ] {
-            let label = suffix
-                .map(|suffix| format!("-{suffix}"))
-                .unwrap_or_default();
+            let label = suffix.map_or_default(|suffix| format!("-{suffix}"));
             let path = dir.join("nested").join(format!("model{table}{label}.tsv"));
             let bytes = fs::read(&path).unwrap();
-            assert!(!bytes.is_empty());
+            assert_ne!(bytes, [] as [u8; 0]);
             previous.push((path, bytes));
         }
     }

@@ -4,6 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
+use cityjson_lib::cityjson_types::resources::handles::GeometryHandle;
 use cityjson_lib::cityjson_types::v2_0::boundary::Boundary;
 use cityjson_lib::cityjson_types::v2_0::{GeometryType, VertexIndex};
 use cityjson_lib::CityModel;
@@ -12,13 +13,14 @@ use rusqlite::{params, params_from_iter, Connection, Transaction};
 
 use crate::{
     tabular::{
-        geometry_ref_to_wkb, semantic_primitive_geometry, tabulate_cityobject_type_schema,
-        value_to_json,
+        geometry_handle_id, geometry_ref_to_wkb, semantic_primitive_geometry,
+        tabulate_cityobject_type_schema, value_to_json,
     },
     tabulate_addresses, tabulate_cityobject_hierarchy, tabulate_cityobjects,
-    tabulate_model_metadata, tabulate_semantic_hierarchy, tabulate_semantic_primitives,
-    AddressTable, CityObjectHierarchyTable, CityObjectRow, LogicalType, MetadataTable,
-    SemanticHierarchyTable, SemanticPrimitiveTable, TableSchema, TiledMetadataTable, Value,
+    tabulate_model_metadata, tabulate_semantic_assignments, tabulate_semantic_hierarchy,
+    tabulate_semantic_primitives, AddressTable, CityObjectHierarchyTable, CityObjectRow,
+    LogicalType, MetadataTable, SemanticHierarchyTable, SemanticPrimitiveTable, TableSchema,
+    TiledMetadataTable, Value,
 };
 
 const GPKG_APPLICATION_ID: i32 = 0x4750_4b47;
@@ -46,6 +48,14 @@ struct FeatureLayerState<'model> {
 }
 
 type FeatureLayerKey = (String, String, Option<String>);
+
+/// Tracks the feature layers created so far while exporting `CityObject` rows.
+#[derive(Default)]
+struct FeatureLayerRegistry<'model> {
+    used_table_names: HashSet<String>,
+    layer_names: BTreeMap<FeatureLayerKey, String>,
+    layers: BTreeMap<String, FeatureLayerState<'model>>,
+}
 
 /// Converts a `CityJSON` model to a `GeoPackage` file.
 ///
@@ -107,9 +117,7 @@ pub fn convert_to_gpkg<P: AsRef<Path>>(
     create_core_tables(&tx)?;
     insert_standard_spatial_ref_systems(&tx, &resolved_srs)?;
 
-    let mut used_table_names = HashSet::new();
-    let mut feature_layer_names = BTreeMap::new();
-    let mut feature_layers: BTreeMap<String, FeatureLayerState<'_>> = BTreeMap::new();
+    let mut layers = FeatureLayerRegistry::default();
 
     export_feature_layers(
         &FeatureLayerExport {
@@ -117,13 +125,12 @@ pub fn convert_to_gpkg<P: AsRef<Path>>(
             model,
             cityobject_rows: &cityobject_rows,
             cityobject_type_schemas: &cityobject_type_schemas,
+            include_semantics: options.include_semantics,
             srs_id: resolved_srs.srs_id,
             last_change: &last_change,
             split_lod: options.split_lod,
         },
-        &mut used_table_names,
-        &mut feature_layer_names,
-        &mut feature_layers,
+        &mut layers,
     )?;
 
     if let Some((cityobject_hierarchy, semantic_hierarchy)) = hierarchy {
@@ -136,7 +143,7 @@ pub fn convert_to_gpkg<P: AsRef<Path>>(
     if let Some(semantics_table) = semantics {
         create_semantics_table(&tx, &semantics_table, resolved_srs.srs_id, &last_change)?;
         let extent = insert_semantics_rows(&tx, &semantics_table, resolved_srs.srs_id)?;
-        feature_layers.insert(
+        layers.layers.insert(
             "semantics".to_string(),
             FeatureLayerState {
                 insert_sql: String::new(),
@@ -149,7 +156,7 @@ pub fn convert_to_gpkg<P: AsRef<Path>>(
     if let Some(address_table) = addresses {
         create_address_table(&tx, &address_table, resolved_srs.srs_id, &last_change)?;
         let extent = insert_address_rows(&tx, &address_table, resolved_srs.srs_id)?;
-        feature_layers.insert(
+        layers.layers.insert(
             "addresses".to_string(),
             FeatureLayerState {
                 insert_sql: String::new(),
@@ -159,7 +166,7 @@ pub fn convert_to_gpkg<P: AsRef<Path>>(
         );
     }
 
-    update_feature_layer_extents(&tx, &feature_layers)?;
+    update_feature_layer_extents(&tx, &layers.layers)?;
 
     tx.commit()?;
 
@@ -175,9 +182,31 @@ struct FeatureLayerExport<'tx, 'conn, 'model, 'rows> {
     model: &'model CityModel,
     cityobject_rows: &'rows [CityObjectRow<'rows, 'model>],
     cityobject_type_schemas: &'rows BTreeMap<String, TableSchema<'model>>,
+    include_semantics: bool,
     srs_id: i32,
     last_change: &'tx str,
     split_lod: bool,
+}
+
+/// Returns the geometry handles whose every primitive carries a semantic assignment.
+///
+/// Only geometries with a semantics map produce assignment rows, so handles absent
+/// from the assignment table are never covered. A single unassigned primitive
+/// disqualifies the geometry because the `semantics` layer stores only assigned
+/// primitives; omitting the feature geometry would lose that primitive.
+fn fully_covered_geometry_handles(model: &CityModel) -> Result<HashSet<GeometryHandle>> {
+    let assignments = tabulate_semantic_assignments(model)?;
+    let mut covered = HashSet::new();
+    let mut uncovered = HashSet::new();
+    for row in assignments.rows() {
+        if row.semantic_id.is_some() {
+            covered.insert(row.geometry_handle);
+        } else {
+            uncovered.insert(row.geometry_handle);
+        }
+    }
+    covered.retain(|handle| !uncovered.contains(handle));
+    Ok(covered)
 }
 
 fn cityobject_type_schemas<'model>(
@@ -200,117 +229,150 @@ fn cityobject_type_schemas<'model>(
 
 fn export_feature_layers<'model>(
     export: &FeatureLayerExport<'_, '_, 'model, '_>,
-    used_table_names: &mut HashSet<String>,
-    feature_layer_names: &mut BTreeMap<FeatureLayerKey, String>,
-    feature_layers: &mut BTreeMap<String, FeatureLayerState<'model>>,
+    registry: &mut FeatureLayerRegistry<'model>,
 ) -> Result<()> {
+    // Geometry is only omitted from feature layers when the `semantics` layer is
+    // part of the same output and stores every primitive of the geometry.
+    let covered_geometry_handles = export
+        .include_semantics
+        .then(|| fully_covered_geometry_handles(export.model))
+        .transpose()?;
     for (cityobject_ix, (_, cityobject)) in export.model.cityobjects().iter().enumerate() {
         let row = &export.cityobject_rows[cityobject_ix];
 
         let cityobject_type = row.cityobject_type_name().to_string();
         let Some(geometry_handles) = cityobject.geometry().filter(|handles| !handles.is_empty())
         else {
-            export_geometryless_cityobject(
-                export,
-                used_table_names,
-                feature_layer_names,
-                feature_layers,
-                row,
-                &cityobject_type,
-            )?;
+            export_geometryless_cityobject(export, registry, row, &cityobject_type)?;
             continue;
         };
 
         for geometry_handle in geometry_handles.iter().copied() {
-            let geometry = export.model.resolve_geometry(geometry_handle)?;
-            let Some(boundary) = geometry.boundaries() else {
-                continue;
-            };
-
-            let geometry_type = *geometry.type_geometry();
-            let encoded =
-                encode_geometry_blob(export.model, geometry_type, boundary, export.srs_id)?;
-            let geometry_family = geometry_type.to_string();
-            let lod = if export.split_lod {
-                Some(
-                    geometry
-                        .lod()
-                        .map_or_else(|| "none".to_string(), ToString::to_string),
-                )
-            } else {
-                None
-            };
-            let layer_key = (
-                cityobject_type.clone(),
-                geometry_family.clone(),
-                lod.clone(),
-            );
-            let layer_table_name = feature_layer_names
-                .entry(layer_key)
-                .or_insert_with(|| {
-                    let base =
-                        layer_table_name_base(&cityobject_type, &geometry_family, lod.as_deref());
-                    unique_identifier(base, used_table_names)
-                })
-                .clone();
-            let state = match feature_layers.entry(layer_table_name) {
-                Entry::Occupied(entry) => entry.into_mut(),
-                Entry::Vacant(entry) => {
-                    let table_name = entry.key().clone();
-                    let schema = export
-                        .cityobject_type_schemas
-                        .get(&cityobject_type)
-                        .cloned()
-                        .unwrap_or_default();
-                    create_feature_table(
-                        export.tx,
-                        &table_name,
-                        &schema,
-                        export.srs_id,
-                        geometry_type,
-                        export.last_change,
-                    )?;
-                    entry.insert(FeatureLayerState {
-                        insert_sql: feature_insert_sql(&table_name, &schema),
-                        schema,
-                        extent: None,
-                    })
-                }
-            };
-            state.extent = union_bbox(state.extent, encoded.envelope);
-            insert_feature_row(
-                export.tx,
-                &state.insert_sql,
-                FeatureRowInsert {
-                    model: export.model,
-                    row,
-                    geometry_type,
-                    lod: geometry.lod().map(ToString::to_string),
-                    geom_blob: encoded.blob,
-                    schema: &state.schema,
-                },
+            export_cityobject_geometry(
+                export,
+                covered_geometry_handles.as_ref(),
+                registry,
+                row,
+                &cityobject_type,
+                geometry_handle,
             )?;
         }
     }
     Ok(())
 }
 
+fn export_cityobject_geometry<'model>(
+    export: &FeatureLayerExport<'_, '_, 'model, '_>,
+    covered_geometry_handles: Option<&HashSet<GeometryHandle>>,
+    registry: &mut FeatureLayerRegistry<'model>,
+    row: &CityObjectRow<'_, 'model>,
+    cityobject_type: &str,
+    geometry_handle: GeometryHandle,
+) -> Result<()> {
+    let geometry = export.model.resolve_geometry(geometry_handle)?;
+    let Some(boundary) = geometry.boundaries() else {
+        return Ok(());
+    };
+
+    let geometry_type = *geometry.type_geometry();
+    // When the `semantics` layer stores every primitive of this geometry, the
+    // feature row keeps its identity and attributes but omits `geom`.
+    let omit_geometry =
+        covered_geometry_handles.is_some_and(|covered| covered.contains(&geometry_handle));
+    let encoded = if omit_geometry {
+        None
+    } else {
+        Some(encode_geometry_blob(
+            export.model,
+            geometry_type,
+            boundary,
+            export.srs_id,
+        )?)
+    };
+    let geometry_family = geometry_type.to_string();
+    let lod = if export.split_lod {
+        Some(
+            geometry
+                .lod()
+                .map_or_else(|| "none".to_string(), ToString::to_string),
+        )
+    } else {
+        None
+    };
+    let layer_key = (
+        cityobject_type.to_string(),
+        geometry_family.clone(),
+        lod.clone(),
+    );
+    let layer_table_name = registry
+        .layer_names
+        .entry(layer_key)
+        .or_insert_with(|| {
+            let base = layer_table_name_base(cityobject_type, &geometry_family, lod.as_deref());
+            unique_identifier(base, &mut registry.used_table_names)
+        })
+        .clone();
+    let state = match registry.layers.entry(layer_table_name) {
+        Entry::Occupied(entry) => entry.into_mut(),
+        Entry::Vacant(entry) => {
+            let table_name = entry.key().clone();
+            let schema = export
+                .cityobject_type_schemas
+                .get(cityobject_type)
+                .cloned()
+                .unwrap_or_default();
+            create_feature_table(
+                export.tx,
+                &table_name,
+                &schema,
+                export.srs_id,
+                geometry_type,
+                covered_geometry_handles.is_some(),
+                export.last_change,
+            )?;
+            entry.insert(FeatureLayerState {
+                insert_sql: feature_insert_sql(&table_name, &schema),
+                schema,
+                extent: None,
+            })
+        }
+    };
+    if let Some(encoded) = &encoded {
+        state.extent = union_bbox(state.extent, encoded.envelope);
+    }
+    insert_feature_row(
+        export.tx,
+        &state.insert_sql,
+        FeatureRowInsert {
+            model: export.model,
+            row,
+            geometry_id: sqlite_integer(geometry_handle_id(geometry_handle), "geometry_id")?,
+            geometry_type,
+            lod: geometry.lod().map(ToString::to_string),
+            geom_blob: encoded.map(|encoded| encoded.blob),
+            schema: &state.schema,
+        },
+    )
+}
+
 fn export_geometryless_cityobject<'model>(
     export: &FeatureLayerExport<'_, '_, 'model, '_>,
-    used_table_names: &mut HashSet<String>,
-    feature_layer_names: &mut BTreeMap<FeatureLayerKey, String>,
-    feature_layers: &mut BTreeMap<String, FeatureLayerState<'model>>,
+    registry: &mut FeatureLayerRegistry<'model>,
     row: &CityObjectRow<'_, 'model>,
     cityobject_type: &str,
 ) -> Result<()> {
     let layer_key = (cityobject_type.to_string(), String::new(), None);
-    let table_name = feature_layer_names
+    let table_name = registry
+        .layer_names
         .entry(layer_key)
         .or_insert_with(|| {
-            unique_identifier(sanitize_identifier(cityobject_type), used_table_names)
+            unique_identifier(
+                sanitize_identifier(cityobject_type),
+                &mut registry.used_table_names,
+            )
         })
         .clone();
-    let state = match feature_layers.entry(table_name) {
+    let state = match registry.layers.entry(table_name) {
         Entry::Occupied(entry) => entry.into_mut(),
         Entry::Vacant(entry) => {
             let table_name = entry.key().clone();
@@ -564,17 +626,20 @@ fn create_feature_table(
     schema: &TableSchema<'_>,
     srs_id: i32,
     geometry_type: GeometryType,
+    geom_nullable: bool,
     last_change: &str,
 ) -> Result<()> {
     let geometry_type_name = gpkg_geometry_type_name(geometry_type);
+    let geom_nullability = if geom_nullable { "" } else { " NOT NULL" };
     let mut columns = vec![
         "id INTEGER PRIMARY KEY".to_string(),
         "cityobject_id TEXT NOT NULL".to_string(),
+        "geometry_id INTEGER NOT NULL".to_string(),
         "cityobject_type TEXT NOT NULL".to_string(),
         "geometry_type TEXT NOT NULL".to_string(),
         "lod TEXT".to_string(),
         format!(
-            "{} {} NOT NULL",
+            "{} {}{geom_nullability}",
             quote_ident(GPKG_GEOM_COLUMN_NAME),
             geometry_type_name
         ),
@@ -728,6 +793,7 @@ fn insert_address_rows(
 fn feature_insert_sql(table_name: &str, schema: &crate::TableSchema<'_>) -> String {
     let mut columns = vec![
         quote_ident("cityobject_id"),
+        quote_ident("geometry_id"),
         quote_ident("cityobject_type"),
         quote_ident("geometry_type"),
         quote_ident("lod"),
@@ -778,9 +844,10 @@ fn geometryless_cityobject_insert_sql(table_name: &str, schema: &crate::TableSch
 struct FeatureRowInsert<'row, 'model> {
     model: &'model CityModel,
     row: &'row CityObjectRow<'row, 'model>,
+    geometry_id: i64,
     geometry_type: GeometryType,
     lod: Option<String>,
-    geom_blob: Vec<u8>,
+    geom_blob: Option<Vec<u8>>,
     schema: &'row TableSchema<'model>,
 }
 
@@ -791,10 +858,11 @@ fn insert_feature_row(
 ) -> Result<()> {
     let mut params = vec![
         SqlValue::Text(feature.row.cityobject_id.to_string()),
+        SqlValue::Integer(feature.geometry_id),
         SqlValue::Text(feature.row.cityobject_type_name().to_string()),
         SqlValue::Text(feature.geometry_type.to_string()),
         feature.lod.map_or(SqlValue::Null, SqlValue::Text),
-        SqlValue::Blob(feature.geom_blob),
+        feature.geom_blob.map_or(SqlValue::Null, SqlValue::Blob),
     ];
     params.extend(
         feature
@@ -922,6 +990,9 @@ fn create_semantics_table(
         "geometry_id INTEGER NOT NULL".to_string(),
         "semantic_id INTEGER NOT NULL".to_string(),
         "primitive_ix INTEGER NOT NULL".to_string(),
+        "solid_ix INTEGER".to_string(),
+        "shell_ix INTEGER".to_string(),
+        "surface_ix INTEGER".to_string(),
         "geometry_type TEXT NOT NULL".to_string(),
         "geometry_lod TEXT".to_string(),
         "semantic_type TEXT NOT NULL".to_string(),
@@ -965,8 +1036,7 @@ fn insert_semantics_rows(
         };
         let semantic_type = fixed
             .semantic_type_name()
-            .map(|semantic_type| semantic_type.to_string())
-            .unwrap_or_default();
+            .map_or_default(|semantic_type| semantic_type.to_string());
         let encoded = semantic_primitive_geometry(semantics.model(), fixed)?;
         extent = union_bbox(extent, encoded.bbox);
         let mut params = vec![
@@ -974,6 +1044,9 @@ fn insert_semantics_rows(
             SqlValue::Integer(sqlite_integer(fixed.geometry_id, "geometry_id")?),
             SqlValue::Integer(sqlite_integer(semantic_id, "semantic_id")?),
             SqlValue::Integer(sqlite_integer(fixed.primitive_ix, "primitive_ix")?),
+            option_sql_integer(fixed.solid_ix, "solid_ix")?,
+            option_sql_integer(fixed.shell_ix, "shell_ix")?,
+            option_sql_integer(fixed.surface_ix, "surface_ix")?,
             SqlValue::Text(fixed.geometry_type.to_string()),
             fixed
                 .geometry_lod
@@ -1003,6 +1076,9 @@ fn semantic_insert_sql(schema: &crate::TableSchema<'_>) -> String {
         quote_ident("geometry_id"),
         quote_ident("semantic_id"),
         quote_ident("primitive_ix"),
+        quote_ident("solid_ix"),
+        quote_ident("shell_ix"),
+        quote_ident("surface_ix"),
         quote_ident("geometry_type"),
         quote_ident("geometry_lod"),
         quote_ident("semantic_type"),
@@ -1028,6 +1104,12 @@ fn semantic_insert_sql(schema: &crate::TableSchema<'_>) -> String {
 fn sqlite_integer(value: u64, column: &str) -> Result<i64> {
     i64::try_from(value)
         .with_context(|| format!("{column} value {value} does not fit in SQLite INTEGER"))
+}
+
+fn option_sql_integer(value: Option<u64>, column: &str) -> Result<SqlValue> {
+    value.map_or(Ok(SqlValue::Null), |value| {
+        sqlite_integer(value, column).map(SqlValue::Integer)
+    })
 }
 
 /// Writes the projected metadata for one `CityJSON` model to a `GeoPackage`.

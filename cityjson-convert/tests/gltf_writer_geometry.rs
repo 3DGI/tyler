@@ -273,7 +273,7 @@ fn convert_to_obj_can_clip_to_bbox() {
                 .collect::<Vec<_>>()
         })
         .collect::<Vec<_>>();
-    assert!(!vertices.is_empty());
+    assert_ne!(vertices, [] as [Vec<f64>; 0]);
     assert!(vertices.iter().all(|vertex| {
         vertex[0] >= -1.0e-9
             && vertex[0] <= 1.0 + 1.0e-9

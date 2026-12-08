@@ -1410,8 +1410,7 @@ pub fn tabulate_addresses(model: &CityModel) -> Result<AddressTable<'_>> {
 pub fn tabulate_model_metadata(model: &CityModel) -> Result<MetadataTable<'_>> {
     let row = model
         .metadata()
-        .map(MetadataRow::from_model_metadata)
-        .unwrap_or_default();
+        .map_or_default(MetadataRow::from_model_metadata);
     let extra = infer_attribute_schema([row.extra])?;
     Ok(MetadataTable {
         model,
@@ -1867,7 +1866,7 @@ fn semantic_handle_id(handle: SemanticHandle) -> u64 {
     u64::from(handle.raw_parts().0)
 }
 
-fn geometry_handle_id(handle: GeometryHandle) -> u64 {
+pub(crate) fn geometry_handle_id(handle: GeometryHandle) -> u64 {
     u64::from(handle.raw_parts().0)
 }
 
