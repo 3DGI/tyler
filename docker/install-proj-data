@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+
+destination=$1
+mkdir -p "$destination"
+cp -a /usr/share/proj/. "$destination/"
+
+# Include the Dutch horizontal and vertical transformation grids.
+for grid in nl_nsgi_nlgeo2018.tif nl_nsgi_rdtrans2018.tif; do
+    wget "https://cdn.proj.org/$grid" -O "$destination/$grid"
+done

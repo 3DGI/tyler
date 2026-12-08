@@ -110,8 +110,9 @@ docker run --rm --user "$(id -u):$(id -g)" \
   "3dgi/cjconvert:$tag" input.city.json --output model.glb
 ```
 
-The image includes bundled PROJ and its CRS database. To build it locally from
-the repository root, run `just build-cjconvert-docker` and use the `develop` tag.
+The image includes bundled PROJ, its CRS database, and the same transformation
+grids as the Tyler image. To build it locally from the repository root, run
+`just build-cjconvert-docker` and use the `develop` tag.
 
 Convert a CityJSON file to a GLB file from the command line:
 
