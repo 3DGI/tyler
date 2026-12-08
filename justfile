@@ -77,3 +77,7 @@ feature-check-bundled:
 # Build docker image
 build-docker version="develop" *args:
     docker build --build-arg VERSION={{version}} -t 3dgi/tyler:{{version}} {{args}} -f docker/tyler.dockerfile .
+
+# Build the standalone cjconvert Docker image.
+build-cjconvert-docker version="develop" *args:
+    docker build --build-arg VERSION={{version}} -t 3dgi/cjconvert:{{version}} {{args}} -f docker/cjconvert.dockerfile .

@@ -1,4 +1,4 @@
-FROM rust:1.97.1-trixie AS builder
+FROM rust:1.100.1-trixie AS builder
 
 USER root
 
@@ -15,11 +15,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     sqlite3 && \
     rm -rf /var/lib/apt/lists/*
 
-# Download Dutch transformation grids
-RUN mkdir -p /usr/local/share/proj && \
-    cp -a /usr/share/proj/. /usr/local/share/proj/ && \
-    wget https://cdn.proj.org/nl_nsgi_nlgeo2018.tif -O /usr/local/share/proj/nl_nsgi_nlgeo2018.tif && \
-    wget https://cdn.proj.org/nl_nsgi_rdtrans2018.tif -O /usr/local/share/proj/nl_nsgi_rdtrans2018.tif
+COPY docker/install-proj-data /tmp/install-proj-data
+RUN sh /tmp/install-proj-data /usr/local/share/proj
 
 WORKDIR /usr/src/tyler
 COPY Cargo.toml Cargo.lock ./
