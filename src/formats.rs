@@ -1984,7 +1984,7 @@ pub mod cesium3dtiles {
                 let children = split_tileset.split(0, paths);
                 assert_eq!(children.len(), 1);
                 let (filename, child) = &children[0];
-                let label = suffix.map_or_default(|suffix| format!("-{suffix}"));
+                let label = suffix.map_or(String::new(), |suffix| format!("-{suffix}"));
                 assert_eq!(filename, &format!("tileset-0-0-0{label}.json"));
                 assert_eq!(&split_tileset.root.content.as_ref().unwrap().uri, filename);
                 let path = dataset_dir.join(filename);

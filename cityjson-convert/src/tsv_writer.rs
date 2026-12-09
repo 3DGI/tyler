@@ -433,7 +433,7 @@ fn metadata_fixed_cells(row: &MetadataRow<'_>) -> Vec<String> {
         option_string_cell(row.reference_date.as_deref()),
         option_string_cell(row.reference_system.as_deref()),
         option_string_cell(row.title.as_deref()),
-        row.geographical_extent.map_or_default(bbox_wkt_2d),
+        row.geographical_extent.map_or(String::new(), bbox_wkt_2d),
         option_string_cell(row.contact_name.as_deref()),
         option_string_cell(row.contact_email_address.as_deref()),
         option_string_cell(row.contact_role.as_deref()),
@@ -474,7 +474,7 @@ fn semantic_primitive_cells(row: &SemanticPrimitiveRow<'_>) -> Vec<String> {
         row.geometry_type.to_string(),
         option_string_cell(row.geometry_lod.as_deref()),
         row.semantic_type_name()
-            .map_or_default(|semantic_type| semantic_type.to_string()),
+            .map_or(String::new(), |semantic_type| semantic_type.to_string()),
     ]
 }
 
@@ -483,5 +483,5 @@ fn option_string_cell(value: Option<&str>) -> String {
 }
 
 fn optional_u64_cell(value: Option<u64>) -> String {
-    value.map_or_default(|value| value.to_string())
+    value.map_or(String::new(), |value| value.to_string())
 }

@@ -965,7 +965,7 @@ fn insert_semantics_rows(
         };
         let semantic_type = fixed
             .semantic_type_name()
-            .map_or_default(|semantic_type| semantic_type.to_string());
+            .map_or(String::new(), |semantic_type| semantic_type.to_string());
         let encoded = semantic_primitive_geometry(semantics.model(), fixed)?;
         extent = union_bbox(extent, encoded.bbox);
         let mut params = vec![

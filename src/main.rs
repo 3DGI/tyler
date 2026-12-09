@@ -1067,14 +1067,16 @@ fn inherit_parent_attributes_for_cityobject(
             format!("missing CityObject handle {child_handle} during attribute inheritance")
         })?
         .attributes()
-        .map_or_default(|attributes| attributes.keys().cloned().collect::<HashSet<_>>());
+        .map_or(HashSet::new(), |attributes| {
+            attributes.keys().cloned().collect::<HashSet<_>>()
+        });
 
     let parent_handles = model
         .cityobjects()
         .get(child_handle)
         .ok_or_else(|| format!("missing CityObject handle {child_handle} during parent lookup"))?
         .parents()
-        .map_or_default(<[CityObjectHandle]>::to_vec);
+        .map_or(Vec::new(), <[CityObjectHandle]>::to_vec);
 
     let mut inherited_keys = existing_keys;
     let mut inherited_attributes = Vec::new();

@@ -466,7 +466,7 @@ fn converts_model_to_tsv_file_outputs() {
             "_cityobject_hierarchy",
             "_semantic_hierarchy",
         ] {
-            let label = suffix.map_or_default(|suffix| format!("-{suffix}"));
+            let label = suffix.map_or(String::new(), |suffix| format!("-{suffix}"));
             let path = dir.join("nested").join(format!("model{table}{label}.tsv"));
             let bytes = fs::read(&path).unwrap();
             assert_ne!(bytes, Vec::<u8>::new());
