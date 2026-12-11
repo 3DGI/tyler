@@ -110,7 +110,7 @@
 //! `CityObject` and semantic attributes, and join path segments with `__`.
 //! Within a path segment, `%` is escaped as `%25` and literal `__` as `%5F%5F`.
 //! Conflicts are resolved case-insensitively and deterministically with `__2`,
-//! `__3`, and later suffixes. Null-only fields do not produce columns.
+//! `__3`, and later suffixes. Null-only fields produce nullable columns.
 //! Attribute columns precede extra columns, and fields are ordered
 //! lexicographically at every map level.
 //!
@@ -349,7 +349,7 @@ impl ColumnOrigin {
 /// Logical type of a dynamic column or nested container item.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LogicalType<'model> {
-    /// Null-only value used for empty or all-null retained containers.
+    /// Null-only field or the item type of an empty or all-null container.
     Null,
     /// Boolean value.
     Boolean,
@@ -2297,7 +2297,8 @@ fn infer_type(value: &OwnedAttributeValue) -> Result<LogicalType<'_>> {
         OwnedAttributeValue::Integer(_) => LogicalType::Int64,
         OwnedAttributeValue::Float(_) => LogicalType::Float64,
         OwnedAttributeValue::String(_) => LogicalType::Utf8,
-        OwnedAttributeValue::Null | OwnedAttributeValue::Geometry(_) => LogicalType::Null,
+        OwnedAttributeValue::Null => LogicalType::Null,
+        OwnedAttributeValue::Geometry(_) => LogicalType::GeometryRef,
         OwnedAttributeValue::Vec(values) => infer_list_type(values)?,
         OwnedAttributeValue::Map(values) => {
             let mut schema = StructSchema::default();
@@ -2338,15 +2339,13 @@ fn merge_logical_type_with_value<'model>(
     current: &mut LogicalType<'model>,
     value: &'model OwnedAttributeValue,
 ) -> Result<()> {
-    if matches!(
-        value,
-        OwnedAttributeValue::Null | OwnedAttributeValue::Geometry(_)
-    ) {
+    if matches!(value, OwnedAttributeValue::Null) {
         return Ok(());
     }
     match (&mut *current, value) {
-        (LogicalType::Null, _) => *current = infer_type(value)?,
-        (LogicalType::Boolean, OwnedAttributeValue::Bool(_))
+        (LogicalType::Null | LogicalType::GeometryRef, _) => *current = infer_type(value)?,
+        (_, OwnedAttributeValue::Geometry(_))
+        | (LogicalType::Boolean, OwnedAttributeValue::Bool(_))
         | (LogicalType::UInt64, OwnedAttributeValue::Unsigned(_))
         | (LogicalType::Int64, OwnedAttributeValue::Integer(_))
         | (
@@ -2428,7 +2427,7 @@ fn flatten_struct_schema<'model>(
         path.push(field.name);
         let nullable = inherited_nullable || field.nullable;
         match field.logical_type {
-            LogicalType::Null => {}
+            LogicalType::GeometryRef => {}
             LogicalType::Struct(schema) => {
                 flatten_struct_schema(
                     origin,

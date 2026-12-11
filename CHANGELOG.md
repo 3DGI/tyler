@@ -4,6 +4,9 @@
 
 ### Changed
 
+- GeoPackage and TSV exports retain all-null attribute columns as SQL NULLs
+  and empty TSV fields, respectively.
+
 - Tile export jobs now record explicit `Written`, `Skipped`, or `Failed` outcomes;
   empty jobs are skipped instead of being inferred as successful. Debug replay snapshots
   now persist these outcomes and are intentionally incompatible with older snapshots.
