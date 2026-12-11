@@ -194,7 +194,7 @@ default.
 | Option | Effect |
 |--------|--------|
 | `--gpkg-split-lod` | Writes separate feature layers for each CityObject type, geometry family, and LoD. Without this option, LoDs share a layer and are stored in its `lod` column. |
-| `--gpkg-include-semantics` | Adds a `semantics` feature layer containing semantic primitive rows. |
+| `--gpkg-include-semantics` | Adds a `semantics` feature layer containing semantic primitive rows. Feature rows whose geometry is fully covered by semantics keep their `geometry_id` and attributes but store `NULL` in `geom`, because the `semantics` layer then holds the full geometry as surface records. See [ADR 015](../docs/adr/015-omit-semantics-covered-geometry-from-geopackage-feature-layers.md). |
 | `--gpkg-include-hierarchy` | Adds the non-spatial `cityobject_hierarchy` and `semantic_hierarchy` tables. |
 | `--gpkg-include-address` | Adds an `addresses` feature layer from `CityObject.extra.address` values. |
 | `--gpkg-include-metadata` | Exports source CityJSON metadata through the GeoPackage metadata extension. |
