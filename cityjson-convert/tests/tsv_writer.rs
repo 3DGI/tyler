@@ -228,7 +228,7 @@ fn writes_cityobjects_tsv_with_filtering_ordinal_hierarchy_and_json_cells() {
                 "building":{
                     "type":"Building",
                     "children":["room"],
-                    "attributes":{"name":"Library","scores":[1,2]}
+                    "attributes":{"name":"Library","notes":null,"scores":[1,2]}
                 },
                 "room":{
                     "type":"BuildingRoom",
@@ -263,13 +263,15 @@ fn writes_cityobjects_tsv_with_filtering_ordinal_hierarchy_and_json_cells() {
             "cityobject_type",
             "cityobject_ix",
             "attribute__name",
+            "attribute__notes",
             "attribute__scores",
         ]
     );
     assert_eq!(rows[1][0], "building");
     assert_eq!(rows[1][2], "0");
     assert_eq!(rows[1][3], "Library");
-    assert_eq!(rows[1][4], "[1,2]");
+    assert_eq!(rows[1][4], "");
+    assert_eq!(rows[1][5], "[1,2]");
 
     let hierarchy = tabulate_cityobject_hierarchy(&model).unwrap();
     let mut bytes = Vec::new();

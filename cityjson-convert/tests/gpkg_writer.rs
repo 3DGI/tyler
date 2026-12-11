@@ -89,25 +89,27 @@ fn isolates_schema_by_cityobject_type() {
     );
 }
 
-/// Purpose: preserve absent attributes as SQL NULL in a shared layer.
-/// Input: two `BuildingParts`, only one with `roofType`.
-/// Assertions: the shared column exists and exactly one row is NULL.
+/// Purpose: retain null-only attribute columns and write missing values as SQL NULL.
+/// Input: two `BuildingParts`, one with a typed attribute and top-level and nested nulls.
+/// Assertions: all three columns exist and contain the expected number of non-null values.
 #[test]
-fn writes_absent_shared_layer_attributes_as_null() {
+fn retains_null_only_attributes_in_shared_layer() {
     let model = model(
-        r#""part-1":{"type":"BuildingPart","attributes":{"roofType":"flat"},"geometry":[{"type":"MultiSurface","lod":"1","boundaries":[[[0,1,2,0]]]}]},"part-2":{"type":"BuildingPart","geometry":[{"type":"MultiSurface","lod":"1","boundaries":[[[0,2,3,0]]]}]}"#,
+        r#""part-1":{"type":"BuildingPart","attributes":{"roofType":"flat","note":null,"quality":{"score":null}},"geometry":[{"type":"MultiSurface","lod":"1","boundaries":[[[0,1,2,0]]]}]},"part-2":{"type":"BuildingPart","geometry":[{"type":"MultiSurface","lod":"1","boundaries":[[[0,2,3,0]]]}]}"#,
         Some("EPSG:7415"),
     );
     let directory = TempDir::new().expect("create temporary directory");
     let conn = write(&model, &directory);
-    let nulls: i64 = conn
+    let counts: (i64, i64, i64, i64) = conn
         .query_row(
-            r#"SELECT COUNT(*) FROM buildingpart_multisurface WHERE "attribute__roofType" IS NULL"#,
+            "SELECT COUNT(*), COUNT(attribute__roofType), COUNT(attribute__note),
+                    COUNT(attribute__quality__score)
+             FROM buildingpart_multisurface",
             [],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
-        .expect("count NULL values");
-    assert_eq!(nulls, 1);
+        .expect("count rows and non-null values in the projected columns");
+    assert_eq!(counts, (2, 1, 0, 0));
 }
 
 /// Purpose: disambiguate attribute names that collide under `SQLite` case-insensitive matching.
