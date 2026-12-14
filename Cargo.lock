@@ -185,9 +185,7 @@ dependencies = [
 
 [[package]]
 name = "cityjson-index"
-version = "0.12.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a75c85e899c90164dbf567e789fdd378b6bd85797f0181f623a4c76d794f36a7"
+version = "0.12.2"
 dependencies = [
  "cityjson-lib",
  "cityjson-types",
@@ -205,9 +203,7 @@ dependencies = [
 
 [[package]]
 name = "cityjson-json"
-version = "0.12.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f839ed608a041d1d9d3dddaf217b2406e8bc868fa3e6980f896bfa1c9b30ff91"
+version = "0.12.2"
 dependencies = [
  "cityjson-types",
  "serde",
@@ -216,9 +212,7 @@ dependencies = [
 
 [[package]]
 name = "cityjson-lib"
-version = "0.12.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0ba004f8a23254c413ec39a4a5c480ff096a54732a4d6d3170bba398072263f7"
+version = "0.12.2"
 dependencies = [
  "cityjson-json",
  "cityjson-types",
@@ -232,9 +226,7 @@ dependencies = [
 
 [[package]]
 name = "cityjson-types"
-version = "0.12.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e36a02f2a03f4f0a9bc2f66bc1f520c89379a07f6e28ef09d0a9ac23638f7d64"
+version = "0.12.2"
 dependencies = [
  "num 0.4.3",
 ]
