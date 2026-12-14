@@ -24,6 +24,6 @@ jobs:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
           dockerfile: docker/${{ matrix.image }}.dockerfile
-          tag_semver: ${{ matrix.image == 'tyler' }}
-          tag_names: ${{ matrix.image == 'cjconvert' }}
+          tag_semver: ${{ matrix.image == 'tyler' && !github.event.release.prerelease }}
+          tag_names: ${{ matrix.image == 'cjconvert' || github.event.release.prerelease }}
           buildargs: VERSION

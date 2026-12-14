@@ -23,7 +23,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY cityjson-convert ./cityjson-convert
 COPY src ./src
 
-RUN --mount=type=cache,target=/usr/src/tyler/target cargo install --features proj-system --path .
+RUN --mount=type=cache,target=/usr/src/tyler/target cargo install --locked --features proj-system --path .
 
 COPY docker/strip-docker-image-export ./
 RUN rm -rf /export
