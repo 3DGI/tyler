@@ -181,7 +181,7 @@ pub mod cesium3dtiles {
                 .max(root_bbox[4] - root_bbox[1]))
                 * geometric_error_factor;
 
-            let root = Self::generate_tiles(
+            let (root, _root_bbox) = Self::generate_tiles(
                 quadtree,
                 world,
                 &transformer,
@@ -243,7 +243,7 @@ pub mod cesium3dtiles {
             arg_maxz: Option<i32>,
             content_bv_from_tile: bool,
             content_add_bv: bool,
-        ) -> Tile {
+        ) -> (Tile, Bbox) {
             if !quadtree.children.is_empty() {
                 let tile_id = TileId::from(&quadtree.id);
 
@@ -263,17 +263,13 @@ pub mod cesium3dtiles {
                     );
                     tile_bbox[5] = tile_bbox[2] + tile_bbox[2] * 0.01;
                 }
-                let bounding_volume =
-                    BoundingVolume::region_from_bbox(&tile_bbox, transformer).unwrap();
 
                 // Tyler currently writes full-detail content only at leaves. Internal
                 // tiles are traversal nodes, so their geometric error is a spatial
                 // refinement trigger proportional to the tile footprint.
-                let tile_width = (tile_bbox[3] - tile_bbox[0]).max(tile_bbox[4] - tile_bbox[1]);
-                let geometric_error = tile_width * geometric_error_factor;
                 let mut tile_children: Vec<Tile> = Vec::new();
                 for child in quadtree.children.iter() {
-                    tile_children.push(Self::generate_tiles(
+                    let (child_tile, child_bbox) = Self::generate_tiles(
                         child,
                         world,
                         transformer,
@@ -282,19 +278,35 @@ pub mod cesium3dtiles {
                         arg_maxz,
                         content_bv_from_tile,
                         content_add_bv,
-                    ));
+                    );
+                    // Parent bounding volumes must enclose expanded child bounding
+                    // volumes so traversal and raycasting cannot prune protruding content.
+                    for i in 0..3 {
+                        tile_bbox[i] = tile_bbox[i].min(child_bbox[i]);
+                    }
+                    for i in 3..6 {
+                        tile_bbox[i] = tile_bbox[i].max(child_bbox[i]);
+                    }
+                    tile_children.push(child_tile);
                 }
-                Tile {
-                    id: tile_id,
-                    bounding_volume,
-                    geometric_error,
-                    viewer_request_volume: None,
-                    refine: Some(Refinement::Replace),
-                    transform: None,
-                    content: None,
-                    children: Some(tile_children),
-                    implicit_tiling: None,
-                }
+                let tile_width = (tile_bbox[3] - tile_bbox[0]).max(tile_bbox[4] - tile_bbox[1]);
+                let geometric_error = tile_width * geometric_error_factor;
+                let bounding_volume =
+                    BoundingVolume::region_from_bbox(&tile_bbox, transformer).unwrap();
+                (
+                    Tile {
+                        id: tile_id,
+                        bounding_volume,
+                        geometric_error,
+                        viewer_request_volume: None,
+                        refine: Some(Refinement::Replace),
+                        transform: None,
+                        content: None,
+                        children: Some(tile_children),
+                        implicit_tiling: None,
+                    },
+                    tile_bbox,
+                )
             } else {
                 let tile_id = TileId::from(&quadtree.id);
 
@@ -308,9 +320,7 @@ pub mod cesium3dtiles {
                     );
                     tile_bbox[5] = tile_bbox[2] + tile_bbox[2] * 0.01;
                 }
-                let bounding_volume =
-                    BoundingVolume::region_from_bbox(&tile_bbox, transformer).unwrap();
-                let mut content: Option<Content> = None;
+                let mut content_bbox: Option<Bbox> = None;
 
                 if quadtree.nr_items > 0 {
                     let mut tile_content_bbox_rw =
@@ -318,60 +328,54 @@ pub mod cesium3dtiles {
                     if content_bv_from_tile {
                         tile_content_bbox_rw = tile_bbox;
                     } else {
-                        // Stretch the tile bbox so that it covers the content bbox
-                        tile_content_bbox_rw[0..3]
-                            .iter()
-                            .enumerate()
-                            .for_each(|(i, min_c)| {
-                                if min_c < &tile_bbox[i] {
-                                    tile_bbox[i] = min_c - min_c * 0.01;
-                                }
-                            });
-                        tile_content_bbox_rw[3..6]
-                            .iter()
-                            .enumerate()
-                            .for_each(|(i0, max_c)| {
-                                let i = 3 + i0;
-                                if max_c > &tile_bbox[i] {
-                                    tile_bbox[i] = max_c + max_c * 0.01;
-                                }
-                            });
+                        if tile_content_bbox_rw[5] < tile_content_bbox_rw[2] {
+                            // See explanation above
+                            debug!(
+                                "Leaf tile content {tile_id} {:?} (in input CRS) bbox maxz {} is less than minz {}. Replacing maxz with minz + minz * 0.01.",
+                                &tile_content_bbox_rw, tile_content_bbox_rw[5], tile_content_bbox_rw[2]
+                            );
+                            tile_content_bbox_rw[5] =
+                                tile_content_bbox_rw[2] + tile_content_bbox_rw[2] * 0.01;
+                        }
+                        // Stretch the tile bbox so that it covers the content bbox exactly.
+                        for i in 0..3 {
+                            tile_bbox[i] = tile_bbox[i].min(tile_content_bbox_rw[i]);
+                        }
+                        for i in 3..6 {
+                            tile_bbox[i] = tile_bbox[i].max(tile_content_bbox_rw[i]);
+                        }
                     }
-
-                    if tile_content_bbox_rw[5] < tile_content_bbox_rw[2] {
-                        // See explanation above
-                        debug!(
-                            "Leaf tile content {tile_id} {:?} (in input CRS) bbox maxz {} is less than minz {}. Replacing maxz with minz + minz * 0.01.",
-                            &tile_content_bbox_rw, tile_content_bbox_rw[5], tile_content_bbox_rw[2]
-                        );
-                        tile_content_bbox_rw[5] =
-                            tile_content_bbox_rw[2] + tile_content_bbox_rw[2] * 0.01;
-                    }
+                    content_bbox = Some(tile_content_bbox_rw);
+                }
+                let bounding_volume =
+                    BoundingVolume::region_from_bbox(&tile_bbox, transformer).unwrap();
+                let content = content_bbox.map(|bbox| {
                     let content_bounding_volume =
-                        BoundingVolume::region_from_bbox(&tile_content_bbox_rw, transformer)
-                            .unwrap();
-
-                    content = Some(Content {
+                        BoundingVolume::region_from_bbox(&bbox, transformer).unwrap();
+                    Content {
                         bounding_volume: if content_add_bv {
                             Some(content_bounding_volume)
                         } else {
                             None
                         },
                         uri: format!("t/{}.glb", quadtree.id),
-                    });
-                }
+                    }
+                });
 
-                Tile {
-                    id: tile_id,
-                    bounding_volume,
-                    geometric_error: 0.0,
-                    viewer_request_volume: None,
-                    refine: Some(Refinement::Replace),
-                    transform: None,
-                    content,
-                    children: None,
-                    implicit_tiling: None,
-                }
+                (
+                    Tile {
+                        id: tile_id,
+                        bounding_volume,
+                        geometric_error: 0.0,
+                        viewer_request_volume: None,
+                        refine: Some(Refinement::Replace),
+                        transform: None,
+                        content,
+                        children: None,
+                        implicit_tiling: None,
+                    },
+                    tile_bbox,
+                )
             }
         }
 
@@ -1870,6 +1874,47 @@ pub mod cesium3dtiles {
             }
         }
 
+        fn tile_region(tile: &Tile) -> [f64; 6] {
+            match tile.bounding_volume {
+                BoundingVolume::Region(region) => region,
+                _ => panic!("tile {} should have a region bounding volume", tile.id),
+            }
+        }
+
+        fn content_region(tile: &Tile) -> [f64; 6] {
+            match tile
+                .content
+                .as_ref()
+                .and_then(|content| content.bounding_volume)
+            {
+                Some(BoundingVolume::Region(region)) => region,
+                _ => panic!("tile {} should have a region content bounding volume", tile.id),
+            }
+        }
+
+        fn find_content_tile(tile: &Tile) -> Option<&Tile> {
+            if tile.content.is_some() {
+                return Some(tile);
+            }
+            tile.children
+                .as_ref()?
+                .iter()
+                .find_map(find_content_tile)
+        }
+
+        fn assert_region_contains(outer: [f64; 6], inner: [f64; 6], context: &str) {
+            let eps = 1.0e-12;
+            assert!(
+                outer[0] <= inner[0] + eps
+                    && outer[1] <= inner[1] + eps
+                    && outer[2] >= inner[2] - eps
+                    && outer[3] >= inner[3] - eps
+                    && outer[4] <= inner[4] + eps
+                    && outer[5] >= inner[5] - eps,
+                "{context}: outer region {outer:?} does not contain inner region {inner:?}"
+            );
+        }
+
         #[test]
         fn test_implicittiling() {
             let dataset_dir = unique_test_dir("implicittiling");
@@ -1965,6 +2010,104 @@ pub mod cesium3dtiles {
 
             let i = ImplicitTiling::default();
             println!("{}", serde_json::to_string(&i).unwrap());
+        }
+
+        #[test]
+        fn test_tile_bounding_volumes_enclose_protruding_content() {
+            let dataset_dir = unique_test_dir("protruding-content");
+            let metadata =
+                fs::read_to_string(resource_path("3dbag_x00.city.json")).expect("read metadata");
+            let feature = fs::read_to_string(resource_path("3dbag_feature_x71.city.jsonl"))
+                .expect("read feature");
+            let ndjson_source = dataset_dir.join("source.city.jsonl");
+            fs::write(&ndjson_source, format!("{metadata}\n{feature}\n"))
+                .expect("write ndjson source");
+
+            let resolved = cityjson_index::resolve_dataset(&dataset_dir, None)
+                .expect("resolve cjindex dataset");
+            let mut city_index =
+                cityjson_index::CityIndex::open(resolved.storage_layout(), &resolved.index_path)
+                    .expect("open index");
+            city_index.reindex().expect("reindex");
+            let metadata_doc = city_index
+                .metadata()
+                .expect("load metadata")
+                .first()
+                .expect("metadata exists")
+                .as_ref()
+                .clone();
+            let feature_base_document =
+                serde_json::to_vec(&metadata_doc).expect("serialize metadata");
+            let metadata_path = dataset_dir.join("metadata.city.json");
+            fs::write(&metadata_path, &feature_base_document).expect("write metadata");
+
+            let cityobject_types = Some(vec![
+                crate::parser::CityObjectType::Building,
+                crate::parser::CityObjectType::BuildingPart,
+            ]);
+            let feature_filter = crate::build_feature_filter(
+                cityobject_types.as_ref(),
+                &std::collections::BTreeMap::new(),
+            );
+            let mut world = crate::parser::World::from_cjindex(
+                crate::parser::InputSource::from_cjindex_resolved(&resolved),
+                metadata_path,
+                feature_base_document,
+                200,
+                cityobject_types,
+                feature_filter,
+                None,
+                None,
+            )
+            .unwrap();
+
+            // One feature is indexed in one grid cell, but its bbox protrudes
+            // well outside that cell (and outside the tile grid).
+            let mut grid = SquareGrid::new(&[84995.0, 446316.0, -5.0, 85003.0, 446324.0, 50.0], 2, 7415);
+            let feature = crate::parser::Feature {
+                centroid: [84996.5, 446317.5],
+                reference: Default::default(),
+                bbox: [84990.0, 446310.0, 0.0, 85010.0, 446330.0, 60.0],
+                needs_type_filter: false,
+            };
+            let cell = grid.layout().locate_point(&feature.centroid);
+            grid.cell_mut(&cell).feature_ids.push(0);
+            grid.cell_mut(&cell).nr_vertices = 20;
+            world.grid = grid;
+            world.features = vec![feature];
+
+            let quadtree =
+                QuadTree::from_world(&world, crate::spatial_structs::QuadTreeCapacity::Vertices(0));
+            let source_crs = format!("EPSG:{}", world.crs.to_epsg().unwrap());
+            let root_bbox = quadtree.bbox(&world.grid);
+            let root_enu_frame =
+                RootEnuFrame::from_bbox(&source_crs, &root_bbox).expect("root ENU frame");
+            let tileset = Tileset::from_quadtree(
+                &quadtree,
+                &world,
+                0.024,
+                200,
+                None,
+                None,
+                false,
+                true,
+                &root_enu_frame,
+            );
+
+            let leaf = find_content_tile(&tileset.root)
+                .expect("one leaf should contain the feature");
+            let leaf_region = tile_region(leaf);
+            let leaf_content_region = content_region(leaf);
+            assert_region_contains(
+                leaf_region,
+                leaf_content_region,
+                "leaf bounding volume must enclose its content",
+            );
+            assert_region_contains(
+                tile_region(&tileset.root),
+                leaf_region,
+                "parent bounding volume must enclose protruding child content",
+            );
         }
 
         #[test]
